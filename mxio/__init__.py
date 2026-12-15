@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, asdict
 from os import PathLike
 from pathlib import Path
-from typing import Union, Optional, Tuple, TypedDict, BinaryIO, Sequence, Any
+from typing import Union, Optional, TypedDict, BinaryIO, Sequence, Any
 
 import numpy
 from numpy.typing import NDArray, ArrayLike
@@ -50,10 +50,10 @@ class XYPair:
 
 @dataclass
 class Geometry:
-    detector: Tuple[Tuple[float, float, float], Tuple[float, float, float]] = ((1., 0., 0.), (0., 1., 0.))
-    goniometer: Tuple[float, float, float] = (1., 0., 0.)
-    beam: Tuple[float, float, float] = (0., 0., 1.)
-    polarization: Tuple[float, float, float] = (0., 1., 0.)
+    detector: tuple[tuple[float, float, float], tuple[float, float, float]] = ((1., 0., 0.), (0., 1., 0.))
+    goniometer: tuple[float, float, float] = (1., 0., 0.)
+    beam: tuple[float, float, float] = (0., 0., 1.)
+    polarization: tuple[float, float, float] = (0., 1., 0.)
 
 
 class HeaderAttrs(TypedDict):
@@ -126,12 +126,12 @@ class DataSet(ABC):
     index: int
     geometry: Geometry
     size: int
-    tags: Tuple[str, ...]
+    tags: tuple[str, ...]
     frame: Union[ImageFrame, None]
 
     def __init__(
             self, file_path: Union[PathLike, str, None] = None,
-            tags: Tuple[str, ...] = (),
+            tags: tuple[str, ...] = (),
             attrs: Union[DataSetAttrs, None] = None
     ):
         self.name = ""
@@ -224,7 +224,7 @@ class DataSet(ABC):
                 return format_cls(filename, tags=tags)
 
     @classmethod
-    def get_format(cls, file: BinaryIO, extension: str) -> Tuple[Union[type["DataSet"], None], Tuple[str, ...]]:
+    def get_format(cls, file: BinaryIO, extension: str) -> tuple[Union[type["DataSet"], None], tuple[str, ...]]:
         """
         Find the best Dataset format class for this dataset and the corresponding tuple of tags
         The best format is the deepest subclass which returns tags for the file.
@@ -350,7 +350,7 @@ class DataSet(ABC):
         contiguous ranges of values.
         For example,  summarize_sequence([1,2,3,4,6,7,8,11]) -> [(1,4),(6,8),(11,11)]
 
-         :return: Sequence[Tuple[int, int]]
+         :return: Sequence[tuple[int, int]]
          """
 
         return list(
@@ -361,22 +361,22 @@ class DataSet(ABC):
 
     @classmethod
     @abstractmethod
-    def identify(cls, file: BinaryIO, extension: str) -> Tuple[str, ...]:
+    def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
         """Identify a file and return a tuple of tags describing the file.
         Should return an empty tuple if the file is not recognized.
 
         :param file: BinaryIO
         :param extension: File name extension
-        :return:  Tuple[str, ...]
+        :return:  tuple[str, ...]
         """
         ...
 
     @abstractmethod
-    def read_file(self, filename: Union[str, Path]) -> Tuple[HeaderAttrs, NDArray]:
+    def read_file(self, filename: Union[str, Path]) -> tuple[HeaderAttrs, NDArray]:
         """
         Read the file and return a header dictionary and a 2D array representing the image
         :param filename: file to read
-        :return: Tuple[dict, NDArray]
+        :return: tuple[dict, NDArray]
         """
         ...
 
@@ -439,7 +439,7 @@ def find_sweep(path: Path, name=r'.+?') -> dict:
                 file_path.name for file_path in directory.iterdir()
                 if frame_pattern.match(file_path.name)
             ]
-            common_name = os.path.commonprefix(names)
+            common_name = os.path.commonpath(names)
             return find_sweep(path, name=common_name)
         else:
             return {

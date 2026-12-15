@@ -1,12 +1,11 @@
-import os
 import struct
 
 from pathlib import Path
-from typing import Tuple, Union, BinaryIO
+from typing import Union, BinaryIO
 from numpy.typing import NDArray
 
 from parsefire import parser
-from mxio import DataSet, XYPair
+from mxio import DataSet, XYPair, HeaderAttrs, Geometry
 
 __all__ = [
     "MAR345DataSet"
@@ -60,7 +59,7 @@ HEADER_LEXICON = {
 class MAR345DataSet(DataSet):
 
     @classmethod
-    def identify(cls, file: BinaryIO, extension: str) -> Tuple[str, ...]:
+    def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
 
         try:
             from pycbf.img import Img
@@ -72,15 +71,17 @@ class MAR345DataSet(DataSet):
                 return "MAR345 Area Detector Image", "Big-Endian"
             elif magic == b'\xd2\x04':
                 return "MAR345 Area Detector Image", "Little-Endian"
+        return ()
 
-    def read_file(self, filename: Union[str, Path]) -> Tuple[dict, NDArray]:
+    def read_file(self, filename: Union[str, Path]) -> tuple[HeaderAttrs, NDArray]:
         try:
             from pycbf.img import Img
         except ImportError:
             return {}, None
 
         # Read MAR345 header
-        with open(Path(filename), 'rb') as file:
+        file_path = Path(filename)
+        with open(file_path, 'rb') as file:
             endian = '>' if "Big-Endian" in self.tags else '<'
             info = {
                 key: struct.unpack(f"{endian}{format_str}", file.read(struct.calcsize(f"{endian}{format_str}")))
@@ -107,9 +108,12 @@ class MAR345DataSet(DataSet):
                 start_angle = keywords['start_omega']
                 delta_angle = keywords['end_omega'] - start_angle
 
-            header = {
+            header: HeaderAttrs = {
                 'format': 'MAR345',
-                'filename': os.path.basename(filename),
+                'serial_number': str(keywords['scanner']),
+                'geometry': Geometry(),
+                'sensor_thickness': 0.207,
+                'filename': file_path.name,
                 'pixel_size': XYPair(info['pixel_size'][0]/1000, info['pixel_size'][1]/1000),
                 'center': XYPair(*keywords['center']),
                 'size': XYPair(info['width'][0], info['width'][0]),
@@ -130,10 +134,8 @@ class MAR345DataSet(DataSet):
 
             file.seek(4096)
 
-            # read image data
-            img = Img()
-            swap = 1 if endian == '>' else 0
-            img.read_mar345data(file, (header['size'].x, header['size'].y, info['overloads'][0], swap))
-            data = img.image
+        # read image data
+        _img = Img.read_mar345(file_path)
+        data = _img.image
 
         return header, data

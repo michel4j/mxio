@@ -37,6 +37,13 @@ def save_array(name, data):
         fobj.create_dataset(name, data=data, **hdf5plugin.Bitshuffle(nelems=0, lz4=True))
 
 
+def conv_dist(v):
+    if isinstance(v, numpy.ndarray):
+        return float(v[0]) * 1000
+    else:
+        return float(v) * 1000
+
+
 CONVERTERS = {
     'detector': lambda v: v.decode('utf-8'),
     'serial_number': lambda v: v.decode('utf-8'),
@@ -44,7 +51,7 @@ CONVERTERS = {
     'pixel_size': lambda v: float(v) * 1000,
     'exposure': float,
     'wavelength': float,
-    'distance': lambda v: float(v) * 1000,
+    'distance': conv_dist,
     'center': float,
     'cutoff_value': int,
     'sensor_thickness': lambda v: float(v) * 1000,

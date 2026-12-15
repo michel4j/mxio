@@ -1,14 +1,15 @@
-import os
-import tifffile as tiff
-import math
-import struct
-import numpy
+from __future__ import annotations
 
+import os
+import struct
 from pathlib import Path
-from typing import Tuple, Union, BinaryIO
+from typing import Union, BinaryIO
+
+import math
+import tifffile as tiff
 from numpy.typing import NDArray
 
-from mxio import DataSet, XYPair, Geometry
+from mxio import DataSet, XYPair, HeaderAttrs, Geometry
 
 __all__ = [
     "MarCCDDataSet"
@@ -18,13 +19,14 @@ __all__ = [
 class MarCCDDataSet(DataSet):
 
     @classmethod
-    def identify(cls, file: BinaryIO, extension: str) -> Tuple[str, ...]:
+    def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
         magic = b'MMX\0\0\0\0\0\0\0\0\0\0\0\0\0'
         file.seek(0x404)
         if file.read(len(magic)) == magic:
             return "MAR Area Detector Image",
+        return ()
 
-    def read_file(self, filename: Union[str, Path]) -> Tuple[dict, NDArray]:
+    def read_file(self, filename: Union[str, Path]) -> tuple[HeaderAttrs, NDArray]:
         # Read MarCCD header
         header_format = 'I16s39I80x'  # 256 bytes
         statistics_format = '3Q7I9I40x128H'  # 128 + 256 bytes
@@ -32,7 +34,8 @@ class MarCCDDataSet(DataSet):
         detector_format = '5i9i9i9i'  # 128 bytes
         source_format = '10i16x10i32x'  # 128 bytes
 
-        with open(Path(filename), 'rb') as file:
+        file_path = Path(filename)
+        with open(file_path, 'rb') as file:
             file.seek(1024)
             header_fields = struct.unpack(header_format, file.read(256))
             statistics_fields = struct.unpack(statistics_format, file.read(128 + 256))
@@ -40,7 +43,13 @@ class MarCCDDataSet(DataSet):
             detector_fields = struct.unpack(detector_format, file.read(128))
             source_fields = struct.unpack(source_format, file.read(128))
 
-        header = {
+        header: HeaderAttrs = {
+            'detector': '',
+            'serial_number': '',
+            'format': 'TIFF',
+            'sensor_thickness': 0.040,
+            'geometry': Geometry(),
+            'sigma': 0.0,
             'pixel_size': XYPair(detector_fields[1] / 1e6, detector_fields[1] / 1e6),
             'center': XYPair(gonio_fields[1] / 1e3, gonio_fields[2] / 1e3),
             'size': XYPair(header_fields[17], header_fields[18]),
@@ -55,7 +64,7 @@ class MarCCDDataSet(DataSet):
             'average': statistics_fields[5] / 1e3,
             'overloads': statistics_fields[8],
             'cutoff_value': header_fields[23],
-            'filename': os.path.basename(filename),
+            'filename': file_path.name,
         }
 
         det_mm = int(round(header['pixel_size'].x * header['size'].x))
@@ -63,5 +72,5 @@ class MarCCDDataSet(DataSet):
         header['format'] = 'TIFF'
 
         data = tiff.imread(str(filename))
-        return header, data
+        return HeaderAttrs(**header), data
 
