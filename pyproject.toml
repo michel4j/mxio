@@ -40,6 +40,7 @@ MARCCD = "mxio.formats.marccd"
 RAXIS = "mxio.formats.raxis"
 SMV = "mxio.formats.smv"
 MAR345 = "mxio.formats.mar345"
+SFRM = "mxio.formats.sfrm"
 
 [build-system]
 requires = ["hatchling", "uv-dynamic-versioning"]

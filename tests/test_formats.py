@@ -100,6 +100,21 @@ class DatasetTestCases(unittest.TestCase):
 
     def test_sfrm_format(self):
         self._assert_valid_format("sfrm")
+        sample = REAL_DATA_DIR / "sfrm" / "4DD4_01_0001.sfrm"
+        if sample.exists():
+            import numpy
+
+            with DataSet.new_from_file(sample) as dset:
+                frame = dset.frame
+                self.assertEqual(frame.format, "SFRM")
+                self.assertEqual(frame.detector, "CCD-LDI-PROTEUMF135")
+                self.assertEqual(frame.serial_number, "541-26-01")
+                self.assertAlmostEqual(frame.distance, 56.6, places=3)
+                self.assertAlmostEqual(frame.pixel_size.x, 0.09, places=3)
+                self.assertAlmostEqual(frame.two_theta, -15.5, places=3)
+                self.assertEqual(frame.data.dtype, numpy.int32)
+                self.assertEqual(int(frame.data.max()), 7182)
+                self.assertEqual(int(frame.data.sum()), 111736596)
 
 
 if __name__ == "__main__":

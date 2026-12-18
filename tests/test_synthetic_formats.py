@@ -455,5 +455,338 @@ class TestStandaloneEigerStream(unittest.TestCase):
         numpy.testing.assert_array_equal(frame.data, pixels.view(numpy.int16))
 
 
+class TestSyntheticSFRM(unittest.TestCase):
+    @staticmethod
+    def _make_sfrm_bytes(
+        pixels: numpy.ndarray,
+        *,
+        fmt: int = 100,
+        version: int = 15,
+        hdrblks: int = 5,
+        npixelb: tuple[int, ...] = (2, 1),
+        noverfl: tuple[int, ...] = (-1, 0, 0),
+        extra_records: list[tuple[str, str]] | None = None,
+        overrides: dict[str, str] | None = None,
+        tables: bytes = b"",
+        trailing_after_eof: bytes = b"",
+    ) -> bytes:
+        h, w = pixels.shape
+        records: list[tuple[str, str]] = [
+            ("FORMAT", str(fmt)),
+            ("VERSION", str(version)),
+            ("HDRBLKS", str(hdrblks)),
+            ("TYPE", "UNWARPED"),
+            ("MODEL", "MACH3 [541-26-01] with KAPPA [49.99403]"),
+            ("NOVERFL", " ".join(str(v) for v in noverfl)),
+            ("NOVER64", "1 0 0"),
+            ("CUMULAT", "10.000000"),
+            ("ELAPSDA", "5.000000 5.000000"),
+            ("RANGE", "0.500000"),
+            ("START", "345.790009"),
+            ("INCREME", "0.500000"),
+            ("ANGLES", "344.500000 360.000000 345.790009 20.000000"),
+            ("NPIXELB", " ".join(str(v) for v in npixelb)),
+            ("NROWS", str(h)),
+            ("NCOLS", str(w)),
+            ("WORDORD", "0"),
+            ("LONGORD", "0"),
+            ("CENTER", f"1.0 2.0 {w / 2.0 + 0.5:.4f} {h / 2.0 - 0.25:.4f}"),
+            ("DISTANC", "5.000000 5.660000"),
+            ("COMPRES", "none"),
+            ("LINEAR", "1.000000 0.000000"),
+            ("WAVELEN", "1.541838 1.540560 1.544390 1.392220"),
+            ("AXIS", "3"),
+            ("DETTYPE", "CCD-LDI-PROTEUMF135 55.560000 0.660000 0 0.254000 0.050800 1"),
+            ("NEXP", "2 567 64 0 1"),
+            ("CCDPARM", "13.9 10.45 40.0 0.0 960000.0"),
+            ("AUTORNG", "0.0 0.0 0.0 0.0 960000.0"),
+        ]
+        if overrides:
+            merged: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for key, val in records:
+                if key in overrides:
+                    if overrides[key] is not None:
+                        merged.append((key, overrides[key]))
+                    seen.add(key)
+                else:
+                    merged.append((key, val))
+            for key, val in overrides.items():
+                if key not in seen and val is not None:
+                    merged.append((key, val))
+            records = merged
+        if extra_records:
+            records.extend(extra_records)
+
+        header = bytearray()
+        for key, val in records:
+            rec = f"{key:<7s}:{val}".encode("ascii")
+            header.extend(rec[:80].ljust(80, b" "))
+        header.extend(b"\x1a\x04")
+        if trailing_after_eof:
+            header.extend(trailing_after_eof)
+        header_len = hdrblks * 512
+        if len(header) > header_len:
+            raise ValueError("Synthetic header exceeds hdrblks * 512")
+        header.extend(b"." * (header_len - len(header)))
+
+        dtype_map = {1: "<u1", 2: "<u2", 4: "<u4"}
+        raw_pixels = numpy.asarray(pixels, dtype=dtype_map[npixelb[0]]).tobytes()
+        return bytes(header) + raw_pixels + tables
+
+    def test_format100_basic_series_header_and_extension_agnostic_identify(self):
+        pixels = numpy.arange(64, dtype=numpy.uint16).reshape(8, 8) + 100
+        raw1 = self._make_sfrm_bytes(pixels, overrides={"START": "10.0", "INCREME": "0.5"})
+        raw2 = self._make_sfrm_bytes(pixels + 5, overrides={"START": "10.5", "INCREME": "0.5"})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = Path(tmpdir) / "series_0001.sfrm"
+            p2 = Path(tmpdir) / "series_0002.sfrm"
+            p1.write_bytes(raw1)
+            p2.write_bytes(raw2)
+
+            with DataSet.new_from_file(p1) as dset:
+                self.assertEqual(list(dset.series), [1, 2])
+                frame = dset.frame
+                self.assertEqual(frame.format, "SFRM")
+                self.assertEqual(frame.detector, "CCD-LDI-PROTEUMF135")
+                self.assertEqual(frame.serial_number, "541-26-01")
+                self.assertEqual(frame.size, XYPair(8, 8))
+                expected_px = (10.0 / 55.56) * (512.0 / 8.0)
+                self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
+                self.assertAlmostEqual(frame.pixel_size.y, expected_px, places=6)
+                self.assertAlmostEqual(frame.distance, 56.6, places=6)
+                self.assertAlmostEqual(frame.center.x, 4.5, places=4)
+                self.assertAlmostEqual(frame.center.y, 8.0 - 3.75, places=4)
+                self.assertAlmostEqual(frame.wavelength, 1.541838, places=6)
+                self.assertAlmostEqual(frame.two_theta, -15.5, places=6)
+                self.assertAlmostEqual(frame.start_angle, 10.0, places=6)
+                self.assertAlmostEqual(frame.delta_angle, 0.5, places=6)
+                self.assertAlmostEqual(frame.exposure, 10.0, places=6)
+                self.assertAlmostEqual(frame.cutoff_value, 960000.0, places=4)
+                self.assertEqual(frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(frame.data, pixels.astype(numpy.int32))
+
+            hdr_only = read_header(p1, frame=2)
+            self.assertNotIn("data", hdr_only)
+            self.assertAlmostEqual(hdr_only["start_angle"], 10.5, places=6)
+
+            # Extension-agnostic identification (e.g., .001)
+            p_num = Path(tmpdir) / "legacy.001"
+            p_num.write_bytes(raw1)
+            with DataSet.new_from_file(p_num) as dset_num:
+                self.assertEqual(dset_num.frame.format, "SFRM")
+
+    @staticmethod
+    def _pad16(buf: bytes) -> bytes:
+        rem = len(buf) % 16
+        return buf if rem == 0 else buf + b"\x00" * (16 - rem)
+
+    def test_format100_1byte_chained_over16_and_over32_tables(self):
+        # 4x4 1-byte raster: two pixels == 255 -> over16 = [300, 65535]; over32 = [123456]
+        raster = numpy.array(
+            [
+                [10, 20, 255, 40],
+                [50, 60, 70, 80],
+                [90, 255, 110, 120],
+                [130, 140, 150, 160],
+            ],
+            dtype=numpy.uint8,
+        )
+        over16 = self._pad16(numpy.array([300, 65535], dtype="<u2").tobytes())
+        over32 = self._pad16(numpy.array([123456], dtype="<u4").tobytes())
+        raw = self._make_sfrm_bytes(
+            raster,
+            npixelb=(1, 1),
+            noverfl=(-1, 2, 1),
+            tables=over16 + over32,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_1b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                expected = raster.astype(numpy.int32)
+                expected[0, 2] = 300
+                expected[2, 1] = 123456
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, expected)
+
+    def test_format100_2byte_baseline_signed_underflow_and_over32(self):
+        # Baseline = 64; zeros are underflows (un-subtracted values: -5, 40), 65535 -> over32 = [70000]
+        # Non-zero pixels had baseline subtracted on disk, so decoder adds +64 to them
+        raster = numpy.array(
+            [
+                [0, 10, 20, 65535],
+                [30, 0, 40, 50],
+            ],
+            dtype=numpy.uint16,
+        )
+        under = self._pad16(numpy.array([-5, 40], dtype="<i1").tobytes())
+        over32 = self._pad16(numpy.array([70000], dtype="<u4").tobytes())
+        raw = self._make_sfrm_bytes(
+            raster,
+            npixelb=(2, 1),
+            noverfl=(2, 0, 1),
+            tables=under + over32,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_2b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                expected = numpy.array(
+                    [
+                        [-5, 74, 84, 70064],
+                        [94, 40, 104, 114],
+                    ],
+                    dtype=numpy.int32,
+                )
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, expected)
+
+    def test_format100_4byte_pixels(self):
+        raster = numpy.array([[0, 100000], [200000, 300000]], dtype=numpy.uint32)
+        raw = self._make_sfrm_bytes(raster, npixelb=(4, 0), noverfl=(-1, 0, 0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_4b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, raster.astype(numpy.int32))
+
+    def test_format86_ascii_overflows_and_dettype_distanc_fallbacks(self):
+        raster = numpy.array([[10, 255, 30], [255, 50, 60]], dtype=numpy.uint8)
+        # 16-byte ASCII entries: 9-char value + 7-char flat index (unsorted order)
+        ascii_table = f"{123456:9d}{3:7d}{98765:9d}{1:7d}".encode("ascii").ljust(512, b"\x00")
+        raw = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=7,
+            hdrblks=5,
+            npixelb=(1,),
+            noverfl=(2,),
+            overrides={
+                "DETTYPE": "CCD-PXL-2K",
+                "DISTANC": "6.000000",
+                "CENTER": "1.5 1.0",
+                "TYPE": "RAW",
+                "AUTORNG": None,
+                "CCDPARM": None,
+                "MODEL": "SMART",
+            },
+            tables=ascii_table,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "smart_0001.gfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                frame = dset.frame
+                self.assertEqual(frame.format, "SFRM")
+                self.assertEqual(frame.detector, "CCD-PXL-2K")
+                self.assertEqual(frame.serial_number, "00-000")
+                expected_px = (10.0 / 56.02) * (512.0 / 2.0)
+                self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
+                # DISTANC[0]=6.0 + CmToGrid(CCD-PXL-2K)=0.8 -> 68.0 mm
+                self.assertAlmostEqual(frame.distance, 68.0, places=6)
+                self.assertAlmostEqual(frame.center.x, 1.5, places=4)
+                self.assertAlmostEqual(frame.center.y, 2.0 - 1.0, places=4)
+                self.assertAlmostEqual(frame.cutoff_value, 65535.0, places=4)
+                expected = numpy.array([[10, 98765, 30], [123456, 50, 60]], dtype=numpy.int32)
+                numpy.testing.assert_array_equal(frame.data, expected)
+
+    def test_format86_v8_submnemonics_and_missing_dettype_default(self):
+        raster = numpy.ones((4, 4), dtype=numpy.uint16)
+        raw_v8 = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=8,
+            npixelb=(2,),
+            noverfl=(0,),
+            overrides={
+                "DETTYPE": "CCD-PXL PIXPERCM:80.0 CMTOGRID:0.75",
+                "DISTANC": "10.0",
+            },
+        )
+        raw_missing = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=7,
+            npixelb=(2,),
+            noverfl=(0,),
+            overrides={"DETTYPE": None, "DISTANC": "10.0"},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = Path(tmpdir) / "v8_0001.sfrm"
+            p2 = Path(tmpdir) / "mw_0001.sfrm"
+            p1.write_bytes(raw_v8)
+            p2.write_bytes(raw_missing)
+
+            h1 = read_header(p1)
+            self.assertAlmostEqual(h1["pixel_size"]["x"], (10.0 / 80.0) * (512.0 / 4.0), places=6)
+            self.assertAlmostEqual(h1["distance"], 107.5, places=6)
+
+            h2 = read_header(p2)
+            self.assertEqual(h2["detector"], "MULTIWIRE")
+            self.assertAlmostEqual(h2["pixel_size"]["x"], (10.0 / 47.5) * (512.0 / 4.0), places=6)
+            self.assertAlmostEqual(h2["distance"], 120.0, places=6)
+
+    def test_header_edge_cases_eof_non_mult5_hdrblks_and_multitoken_nrows(self):
+        raster = numpy.arange(16, dtype=numpy.uint16).reshape(4, 4)
+        # Put a bogus START record after the \x1a\x04 terminator to ensure parsing stops at EOF
+        stale_rec = f"{'START':<7s}:999.0".encode("ascii").ljust(80, b" ")
+        raw = self._make_sfrm_bytes(
+            raster,
+            hdrblks=6,  # not a multiple of 5 (valid in Format 100)
+            overrides={
+                "START": "42.0",
+                "NROWS": "4 1,-0.0014,",
+                "NCOLS": "4 1",
+            },
+            extra_records=[
+                ("CELL", "10.0 20.0 30.0 90.0 90.0"),
+                ("CELL", "120.0"),
+                ("DETPAR", "0 0 0 0.1 0.2"),
+                ("DETPAR", "-0.3"),
+            ],
+            trailing_after_eof=b" " * 78 + stale_rec,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "edge_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                self.assertEqual(dset.frame.size, XYPair(4, 4))
+                self.assertAlmostEqual(dset.frame.start_angle, 42.0, places=6)
+                numpy.testing.assert_array_equal(dset.frame.data, raster.astype(numpy.int32))
+
+        from mxio.formats.sfrm import _read_raw_header
+
+        fields, hdr_size = _read_raw_header(io.BytesIO(raw))
+        self.assertEqual(hdr_size, 6 * 512)
+        self.assertEqual(fields["CELL"].split(), ["10.0", "20.0", "30.0", "90.0", "90.0", "120.0"])
+        self.assertEqual(fields["DETPAR"].split(), ["0", "0", "0", "0.1", "0.2", "-0.3"])
+
+    def test_fail_fast_validation_errors(self):
+        from mxio.formats.sfrm import SFRMDataSet
+
+        raster = numpy.ones((4, 4), dtype=numpy.uint16)
+
+        bad_wordord = self._make_sfrm_bytes(raster, overrides={"WORDORD": "1"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_wordord))
+
+        bad_longord = self._make_sfrm_bytes(raster, overrides={"LONGORD": "1"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_longord))
+
+        bad_compres = self._make_sfrm_bytes(raster, overrides={"COMPRES": "lzw"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_compres))
+
+        # Sentinel/table count mismatch (header claims 1 over32, raster has 0 pixels == 65535)
+        over32 = self._pad16(numpy.array([70000], dtype="<u4").tobytes())
+        mismatch = self._make_sfrm_bytes(raster, noverfl=(-1, 0, 1), tables=over32)
+        with self.assertRaises(ValueError):
+            SFRMDataSet().read_stream(io.BytesIO(mismatch))
+
+
 if __name__ == "__main__":
     unittest.main()
