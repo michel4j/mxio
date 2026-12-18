@@ -236,7 +236,7 @@ def _select_schema(tags: tuple[str, ...]) -> HDF5Schema:
 class HDF5DataSet(ContainerDataSet):
     """Deep reader for both Eiger HDF5 and NXmx multi-frame containers."""
 
-    file: Optional[h5py.File]
+    file: h5py.File
     data_sections: dict[str, range]
     format: str
     schema: HDF5Schema
@@ -261,7 +261,6 @@ class HDF5DataSet(ContainerDataSet):
         return ("HDF5 Area Detector Data",)
 
     def setup(self) -> None:
-        self.file = None
         is_nxmx = "NEXUS" in self.tags
         self.schema = _select_schema(self.tags)
         self.format = self.schema.format_name
