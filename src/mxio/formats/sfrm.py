@@ -7,7 +7,7 @@ import numpy
 from numpy.typing import NDArray
 
 from mxio.dataset import FileSeriesDataSet
-from mxio.types import XYPair
+from mxio.types import Geometry, XYPair
 
 __all__ = [
     "SFRMDataSet",
@@ -209,6 +209,56 @@ def _normalize_angle(angle: float) -> float:
     return 180.0 if normalized == -180.0 else normalized
 
 
+def _rotate_vector(
+    vec: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    angle_deg: float,
+) -> tuple[float, float, float]:
+    """Rotate a 3D vector around a unit axis by angle_deg (right-hand rule)."""
+    v = numpy.asarray(vec, dtype=float)
+    k = numpy.asarray(axis, dtype=float)
+    theta = float(numpy.radians(angle_deg))
+    c = float(numpy.cos(theta))
+    s = float(numpy.sin(theta))
+    rotated = v * c + numpy.cross(k, v) * s + k * float(numpy.dot(k, v)) * (1.0 - c)
+    return (float(rotated[0]), float(rotated[1]), float(rotated[2]))
+
+
+def _build_sfrm_geometry(
+    two_theta: float, axis: int, angles: list[float]
+) -> Geometry:
+    """Build detector Geometry and goniometer axis from SFRM header angles.
+
+    The detector two-theta rotation axis is parallel to the omega axis (1, 0, 0).
+    ANGLES is ordered [two_theta, omega, phi, chi] in degrees; AXIS is 1-based.
+    """
+    omega_axis = (1.0, 0.0, 0.0)
+    two_theta_axis = omega_axis
+    beam = (0.0, 0.0, 1.0)
+
+    fast = _rotate_vector((1.0, 0.0, 0.0), two_theta_axis, -two_theta)
+    slow = _rotate_vector((0.0, 1.0, 0.0), two_theta_axis, -two_theta)
+
+    omega = _normalize_angle(angles[1]) if len(angles) >= 2 else 0.0
+    chi = _normalize_angle(angles[3]) if len(angles) >= 4 else 0.0
+
+    if axis in (1, 2):
+        goniometer = omega_axis
+    elif axis == 4:
+        goniometer = _rotate_vector((0.0, 0.0, 1.0), omega_axis, omega)
+    elif axis == 3:
+        chi_axis = _rotate_vector((0.0, 0.0, 1.0), omega_axis, omega)
+        goniometer = _rotate_vector(omega_axis, chi_axis, chi)
+    else:
+        goniometer = omega_axis
+
+    return Geometry(
+        detector=(fast, slow),
+        goniometer=goniometer,
+        beam=beam,
+    )
+
+
 def _read_raw_header(stream: BinaryIO) -> tuple[dict[str, str], int]:
     """Read and parse the 80-char ASCII header records from an SFRM stream."""
     stream.seek(0)
@@ -344,6 +394,7 @@ def _parse_sfrm_header(
         "center": center,
         "wavelength": wavelength,
         "two_theta": two_theta,
+        "geometry": _build_sfrm_geometry(two_theta, axis, angles),
         "start_angle": start_angle,
         "delta_angle": delta_angle,
         "exposure": exposure,

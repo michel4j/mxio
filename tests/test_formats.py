@@ -112,6 +112,15 @@ class DatasetTestCases(unittest.TestCase):
                 self.assertAlmostEqual(frame.distance, 56.6, places=3)
                 self.assertAlmostEqual(frame.pixel_size.x, 0.09, places=3)
                 self.assertAlmostEqual(frame.two_theta, -15.5, places=3)
+                rad = numpy.radians(-15.5)
+                numpy.testing.assert_allclose(frame.geometry.detector[0], (1.0, 0.0, 0.0), atol=1e-6)
+                numpy.testing.assert_allclose(
+                    frame.geometry.detector[1],
+                    (0.0, numpy.cos(rad), -numpy.sin(rad)),
+                    atol=1e-6,
+                )
+                numpy.testing.assert_allclose(frame.geometry.beam, (0.0, 0.0, 1.0), atol=1e-6)
+                self.assertAlmostEqual(numpy.linalg.norm(frame.geometry.goniometer), 1.0, places=6)
                 self.assertEqual(frame.data.dtype, numpy.int32)
                 self.assertEqual(int(frame.data.max()), 7182)
                 self.assertEqual(int(frame.data.sum()), 111736596)

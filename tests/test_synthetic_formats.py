@@ -560,6 +560,20 @@ class TestSyntheticSFRM(unittest.TestCase):
                 self.assertAlmostEqual(frame.center.y, 8.0 - 3.75, places=4)
                 self.assertAlmostEqual(frame.wavelength, 1.541838, places=6)
                 self.assertAlmostEqual(frame.two_theta, -15.5, places=6)
+                rad = numpy.radians(-15.5)
+                numpy.testing.assert_allclose(frame.geometry.detector[0], (1.0, 0.0, 0.0), atol=1e-6)
+                numpy.testing.assert_allclose(
+                    frame.geometry.detector[1],
+                    (0.0, numpy.cos(rad), -numpy.sin(rad)),
+                    atol=1e-6,
+                )
+                numpy.testing.assert_allclose(frame.geometry.beam, (0.0, 0.0, 1.0), atol=1e-6)
+                chi_rad = numpy.radians(20.0)
+                numpy.testing.assert_allclose(
+                    frame.geometry.goniometer,
+                    (numpy.cos(chi_rad), numpy.sin(chi_rad), 0.0),
+                    atol=1e-6,
+                )
                 self.assertAlmostEqual(frame.start_angle, 10.0, places=6)
                 self.assertAlmostEqual(frame.delta_angle, 0.5, places=6)
                 self.assertAlmostEqual(frame.exposure, 10.0, places=6)
@@ -786,6 +800,27 @@ class TestSyntheticSFRM(unittest.TestCase):
         mismatch = self._make_sfrm_bytes(raster, noverfl=(-1, 0, 1), tables=over32)
         with self.assertRaises(ValueError):
             SFRMDataSet().read_stream(io.BytesIO(mismatch))
+
+    def test_sfrm_geometry_axes(self):
+        from mxio.formats.sfrm import _build_sfrm_geometry
+
+        # AXIS 1 (2theta) and AXIS 2 (omega): goniometer parallel to omega / 2theta axis (1, 0, 0)
+        for axis in (1, 2):
+            geom = _build_sfrm_geometry(22.0, axis, [22.0, 30.0, 10.0, 45.0])
+            rad = numpy.radians(22.0)
+            numpy.testing.assert_allclose(geom.goniometer, (1.0, 0.0, 0.0), atol=1e-6)
+            numpy.testing.assert_allclose(geom.detector[0], (1.0, 0.0, 0.0), atol=1e-6)
+            numpy.testing.assert_allclose(
+                geom.detector[1], (0.0, numpy.cos(rad), -numpy.sin(rad)), atol=1e-6
+            )
+
+        # AXIS 4 (chi): beam axis (0, 0, 1) rotated by omega around (1, 0, 0)
+        geom_chi = _build_sfrm_geometry(0.0, 4, [0.0, 90.0, 0.0, 0.0])
+        numpy.testing.assert_allclose(geom_chi.goniometer, (0.0, -1.0, 0.0), atol=1e-6)
+
+        # AXIS 3 (phi): omega axis rotated by chi around chi_axis (at omega=0)
+        geom_phi = _build_sfrm_geometry(-15.5, 3, [344.5, 0.0, 0.0, 90.0])
+        numpy.testing.assert_allclose(geom_phi.goniometer, (0.0, 1.0, 0.0), atol=1e-6)
 
 
 if __name__ == "__main__":
