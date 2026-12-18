@@ -53,7 +53,7 @@ package = true
 source = "uv-dynamic-versioning"
 
 [tool.hatch.build.targets.wheel]
-packages = ["mxio"]
+packages = ["src/mxio"]
 
 [tool.uv-dynamic-versioning]
 vcs = "git"
