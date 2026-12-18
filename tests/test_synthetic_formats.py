@@ -1,0 +1,792 @@
+import io
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+import h5py
+import numpy
+import tifffile
+
+from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header
+from mxio.formats import cbf
+from mxio.formats.eiger import EigerStream
+from mxio.formats.hdf5 import HDF5DataSet
+from mxio.formats.mar345 import MAR345DataSet
+from mxio.formats.marccd import MarCCDDataSet
+from mxio.formats.raxis import HEADER_SPECS as RAXIS_SPECS, RAXISDataSet
+from mxio.formats.smv import SMVDataSet
+
+
+def _make_smv_bytes(
+    pixels: numpy.ndarray,
+    *,
+    byte_order: str = "little_endian",
+    pixel_size: float = 0.102,
+    size_x: int | None = None,
+    osc_start: float = 10.0,
+) -> bytes:
+    h, w = pixels.shape
+    sx = size_x or w
+    raw_header = (
+        "{\n"
+        "HEADER_BYTES=  512;\n"
+        "DIM=2;\n"
+        f"BYTE_ORDER={byte_order};\n"
+        "TYPE=unsigned_short;\n"
+        f"SIZE1={sx};\n"
+        f"SIZE2={h};\n"
+        f"PIXEL_SIZE={pixel_size};\n"
+        "TIME=1.5;\n"
+        "DISTANCE=250.0;\n"
+        "WAVELENGTH=0.9795;\n"
+        "BEAM_CENTER_X=10.2;\n"
+        "BEAM_CENTER_Y=5.1;\n"
+        f"OSC_START={osc_start};\n"
+        "OSC_RANGE=0.5;\n"
+        "TWOTHETA=0.0;\n"
+        "CCD_IMAGE_SATURATION=65535;\n"
+        "}\n"
+    ).encode("utf-8")
+    header_bytes = raw_header.ljust(512, b" ")
+    arr = pixels.astype(numpy.uint16)
+    if byte_order == "big_endian":
+        arr = arr.byteswap()
+    return header_bytes + arr.tobytes()
+
+
+def _make_marccd_bytes(pixels: numpy.ndarray) -> bytes:
+    tiff_buf = io.BytesIO()
+    tifffile.imwrite(tiff_buf, pixels.astype(numpy.uint16))
+    raw = bytearray(tiff_buf.getvalue())
+    # Ensure buffer is at least 2048 bytes so MarCCD 1024-byte header fits cleanly
+    if len(raw) < 2048:
+        raw.extend(b"\x00" * (2048 - len(raw)))
+
+    # Write MarCCD header at offset 1024 (magic MMX\0... at 0x404)
+    h, w = pixels.shape
+    header_vals = [0] * 41
+    header_vals[0] = 1
+    header_vals[1] = b"MMX" + b"\x00" * 13
+    header_vals[17] = w
+    header_vals[18] = h
+    header_vals[23] = 65535
+    hdr_block = struct.pack("I16s39I80x", *header_vals)
+
+    stats_vals = [0] * (3 + 7 + 9 + 128)
+    stats_vals[3] = int(pixels.min())
+    stats_vals[4] = int(pixels.max())
+    stats_vals[5] = int(round(float(pixels.mean()) * 1000))
+    stats_vals[8] = 0
+    stats_block = struct.pack("3Q7I9I40x128H", *stats_vals)
+
+    gonio_vals = [0] * 28
+    gonio_vals[0] = 300_000  # distance 300 mm
+    gonio_vals[1] = 100_000  # center x 100 px
+    gonio_vals[2] = 100_000  # center y 100 px
+    gonio_vals[4] = 2_000  # exposure 2 s
+    gonio_vals[7] = 0  # two_theta
+    gonio_vals[23] = 1  # axis index -> gonio_vals[8]
+    gonio_vals[8] = 45_000  # start_angle 45 deg
+    gonio_vals[24] = 1_000  # delta_angle 1 deg
+    gonio_block = struct.pack("28i16x", *gonio_vals)
+
+    det_vals = [0] * 32
+    det_vals[1] = 100_000  # 0.1 mm pixel size
+    det_block = struct.pack("5i9i9i9i", *det_vals)
+
+    src_vals = [0] * 20
+    src_vals[3] = 97950  # wavelength 0.9795 A
+    src_block = struct.pack("10i16x10i32x", *src_vals)
+
+    mar_block = hdr_block + stats_block + gonio_block + det_block + src_block
+    raw[1024 : 1024 + len(mar_block)] = mar_block
+    return bytes(raw)
+
+
+def _make_raxis_bytes(pixels: numpy.ndarray) -> bytes:
+    h, w = pixels.shape
+    endian = ">"
+    chunks: list[bytes] = []
+    values = {
+        "instrument": (b"RAXIS4    ",),
+        "version": (b"1.0       ",),
+        "wavelength": (1.5418,),
+        "distance": (180.0,),
+        "start_angle": (15.0,),
+        "end_angle": (16.0,),
+        "exposure": (10.0,),
+        "center": (w / 2.0, h / 2.0),
+        "two_theta": (0.0,),
+        "size": (w, h),
+        "pixel_size": (0.1, 0.1),
+        "num_axes": (3,),  # at byte offset 796 -> < 20 triggers big-endian detection
+        "gonio_axes": (1.0, 0.0, 0.0) + (0.0,) * 12,
+        "scan_axis": (0,),
+    }
+    for key, fmt in RAXIS_SPECS.items():
+        if key in values:
+            chunks.append(struct.pack(f"{endian}{fmt}", *values[key]))
+        else:
+            chunks.append(b"\x00" * struct.calcsize(f"{endian}{fmt}"))
+    header = b"".join(chunks)
+    arr = pixels.astype(numpy.uint16).byteswap()
+    return header + arr.tobytes()
+
+
+def _make_mar345_header_bytes() -> bytes:
+    endian = "<"
+    bin_vals = [
+        (1234,),  # magic 0xd2 0x04 in little-endian uint32
+        (2300,),  # width
+        (3,),  # overloads
+        (0,),
+        (0,),
+        (2300 * 2300,),
+        (150, 150),  # pixel_size 0.15 mm
+        (154180,),
+        (200000,),  # distance 200 mm
+        (0,),
+        (1000,),
+        (0,),
+        (0,),
+        (0,),
+        (0,),
+        (b"MAR345".ljust(64, b"\x00"),),
+    ]
+    from mxio.formats.mar345 import HEADER_SPECS as MAR345_SPECS
+
+    raw = b"".join(
+        struct.pack(f"{endian}{fmt}", *vals)
+        for (_, fmt), vals in zip(MAR345_SPECS.items(), bin_vals)
+    )
+    text = (
+        "\n"
+        "PROGRAM        mar345\n"
+        "DATE           2026-01-01\n"
+        "SCANNER        42\n"
+        "FORMAT         2300 MAR345\n"
+        "HIGH           3\n"
+        "PIXEL          LENGTH 150 HEIGHT 150\n"
+        "GAIN           1.0\n"
+        "WAVELENGTH     1.5418\n"
+        "DISTANCE       200.0\n"
+        "RESOLUTION     2.0\n"
+        "PHI            START 10.0  END 11.0  OSC 1\n"
+        "OMEGA          START 0.0  END 0.0  OSC 0\n"
+        "CHI            0.0\n"
+        "TWOTHETA       0.0\n"
+        "CENTER         X 1150.0  Y 1150.0\n"
+        "MODE           TIME\n"
+        "TIME           5.0\n"
+        "INTENSITY      MIN 0  MAX 5000  AVE 12.5  SIG 3.2\n"
+        "COLLIMATOR     WIDTH 0.3  HEIGHT 0.3\n"
+        "DETECTOR       mar345\n"
+        "END OF HEADER\n"
+    ).encode("utf-8")
+    return raw + text
+
+
+def _create_synthetic_hdf5(path: Path, *, nxmx: bool = False) -> None:
+    with h5py.File(path, "w") as f:
+        if nxmx:
+            f.create_dataset("/entry/definition", data=b"NXmx")
+        f.create_dataset("/entry/instrument/detector/description", data=b"Dectris Eiger 9M")
+        f.create_dataset("/entry/instrument/detector/x_pixel_size", data=0.000075)
+        f.create_dataset("/entry/instrument/detector/y_pixel_size", data=0.000075)
+        f.create_dataset("/entry/instrument/detector/count_time", data=0.1)
+        f.create_dataset("/entry/instrument/beam/incident_wavelength", data=0.9795)
+        f.create_dataset("/entry/instrument/detector/detector_distance", data=0.25)
+        f.create_dataset("/entry/instrument/detector/beam_center_x", data=8.0)
+        f.create_dataset("/entry/instrument/detector/beam_center_y", data=6.0)
+        f.create_dataset("/entry/instrument/detector/sensor_thickness", data=0.00045)
+        f.create_dataset("/entry/instrument/detector/detectorSpecific/x_pixels_in_detector", data=16)
+        f.create_dataset("/entry/instrument/detector/detectorSpecific/y_pixels_in_detector", data=12)
+
+        if nxmx:
+            f.create_dataset("/entry/instrument/detector/serial_number", data=b"E-18-0100")
+            f.create_dataset("/entry/instrument/detector/saturation_value", data=100000)
+            f.create_dataset("/entry/sample/transformations/omega", data=numpy.array([0.0, 0.5, 1.0]))
+            f.create_dataset("/entry/sample/transformations/omega_increment_set", data=0.5)
+        else:
+            f.create_dataset("/entry/instrument/detector/detector_number", data=b"E-18-0200")
+            f.create_dataset(
+                "/entry/instrument/detector/detectorSpecific/countrate_correction_count_cutoff",
+                data=200000,
+            )
+            f.create_dataset("/entry/sample/goniometer/omega", data=numpy.array([10.0, 10.2, 10.4]))
+            f.create_dataset("/entry/sample/goniometer/omega_range_average", data=0.2)
+
+        stack = numpy.stack(
+            [
+                numpy.full((12, 16), 10, dtype=numpy.uint32),
+                numpy.full((12, 16), 20, dtype=numpy.uint32),
+                numpy.full((12, 16), 30, dtype=numpy.uint32),
+            ]
+        )
+        ds = f.create_dataset("/entry/data/data_000001", data=stack)
+        ds.attrs["image_nr_low"] = 1
+        ds.attrs["image_nr_high"] = 3
+
+
+class TestSyntheticBinaryFormats(unittest.TestCase):
+    def test_smv_stream_and_series(self):
+        pixels = numpy.arange(64, dtype=numpy.uint16).reshape(8, 8)
+        raw_le = _make_smv_bytes(pixels, byte_order="little_endian")
+        raw_be = _make_smv_bytes(pixels, byte_order="big_endian")
+
+        self.assertTrue(SMVDataSet.identify(io.BytesIO(raw_le), ".img"))
+        hdr = SMVDataSet.parse_header_stream(io.BytesIO(raw_le), filename="test_001.img")
+        self.assertEqual(hdr["detector"], "UNKNOWN")
+        self.assertAlmostEqual(hdr["wavelength"], 0.9795)
+
+        smv = SMVDataSet()
+        _, data_le = smv.read_stream(io.BytesIO(raw_le), filename="test_001.img")
+        _, data_be = smv.read_stream(io.BytesIO(raw_be), filename="test_001.img")
+        numpy.testing.assert_array_equal(data_le, pixels)
+        numpy.testing.assert_array_equal(data_be, pixels)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = Path(tmpdir) / "run_001.img"
+            p2 = Path(tmpdir) / "run_002.img"
+            p1.write_bytes(_make_smv_bytes(pixels, osc_start=0.0))
+            p2.write_bytes(_make_smv_bytes(pixels + 1, osc_start=0.5))
+
+            dset = DataSet.new_from_file(p1)
+            self.assertEqual(list(dset.series), [1, 2])
+            self.assertEqual(dset.get_sweeps(), [(1, 2)])
+            self.assertEqual(dset.frame.start_angle, 0.0)
+            nxt = dset.next_frame()
+            self.assertEqual(nxt.start_angle, 0.5)
+            self.assertEqual(dset.prev_frame().start_angle, 0.0)
+
+            hdr_only = read_header(p1, frame=2)
+            self.assertNotIn("data", hdr_only)
+            self.assertEqual(hdr_only["start_angle"], 0.5)
+
+    def test_raxis_stream_and_header(self):
+        pixels = numpy.arange(48, dtype=numpy.uint16).reshape(6, 8)
+        raw = _make_raxis_bytes(pixels)
+        self.assertTrue(RAXISDataSet.identify(io.BytesIO(raw), ".osc"))
+        hdr = RAXISDataSet.parse_header_stream(io.BytesIO(raw), filename="test_001.osc")
+        self.assertEqual(hdr["detector"], "RAXIS4")
+        self.assertEqual(hdr["size"], XYPair(8, 6))
+        self.assertAlmostEqual(hdr["delta_angle"], 1.0)
+
+        raxis = RAXISDataSet()
+        _, data = raxis.read_stream(io.BytesIO(raw), filename="test_001.osc")
+        numpy.testing.assert_array_equal(data, pixels)
+
+    def test_marccd_stream_single_open(self):
+        pixels = numpy.arange(64, dtype=numpy.uint16).reshape(8, 8)
+        raw = _make_marccd_bytes(pixels)
+        self.assertTrue(MarCCDDataSet.identify(io.BytesIO(raw), ".img"))
+        hdr = MarCCDDataSet.parse_header_stream(io.BytesIO(raw), filename="mar_001.img")
+        self.assertEqual(hdr["format"], "TIFF")
+        self.assertAlmostEqual(hdr["distance"], 300.0)
+        self.assertAlmostEqual(hdr["wavelength"], 0.9795, places=4)
+        self.assertAlmostEqual(hdr["start_angle"], 45.0)
+
+        mar = MarCCDDataSet()
+        _, data = mar.read_stream(io.BytesIO(raw), filename="mar_001.img")
+        numpy.testing.assert_array_equal(data, pixels)
+
+    def test_mar345_header_stream(self):
+        raw = _make_mar345_header_bytes()
+        tags = MAR345DataSet.identify(io.BytesIO(raw), ".mar2300")
+        self.assertIn("Little-Endian", tags)
+        hdr = MAR345DataSet.parse_header_stream(io.BytesIO(raw), filename="ex.mar2300", tags=tags)
+        self.assertEqual(hdr["format"], "MAR345")
+        self.assertEqual(hdr["serial_number"], "42")
+        self.assertEqual(hdr["size"], XYPair(2300, 2300))
+        self.assertAlmostEqual(hdr["distance"], 200.0)
+        self.assertAlmostEqual(hdr["start_angle"], 10.0)
+        self.assertAlmostEqual(hdr["delta_angle"], 1.0)
+
+
+class TestSyntheticCBF(unittest.TestCase):
+    def test_pure_cbf_helpers(self):
+        mime_stream = io.BytesIO(
+            b"###CBF: VERSION 1.5\n"
+            b"--CIF-BINARY-FORMAT-SECTION--\n"
+            b"Content-Type: application/octet-stream;\n"
+            b'X-Binary-Element-Type: "signed 32-bit integer"\n'
+            b"X-Binary-Size-Fastest-Dimension: 16\n"
+            b"X-Binary-Size-Second-Dimension: 12\n"
+            b"X-Binary-ID: 1\n"
+            b"\n"
+        )
+        mime = cbf.parse_mime_header(mime_stream)
+        self.assertEqual(mime["X-Binary-Size-Fastest-Dimension"], 16)
+        self.assertEqual(mime["X-Binary-Size-Second-Dimension"], 12)
+        self.assertEqual(mime["X-Binary-Element-Type"], "signed 32-bit integer")
+
+        geom = Geometry(detector=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), beam=(0.0, 0.0, 1.0))
+        self.assertAlmostEqual(cbf.compute_two_theta(geom), 0.0)
+
+    def test_cbf_roundtrip_and_header_only(self):
+        pixels = numpy.arange(12 * 16, dtype=numpy.int32).reshape(12, 16)
+        frame = ImageFrame(
+            detector="PILATUS 6M",
+            serial_number="60-0100",
+            format="CBF",
+            filename="synth_0001.cbf",
+            pixel_size=XYPair(0.172, 0.172),
+            center=XYPair(8.0, 6.0),
+            size=XYPair(16, 12),
+            distance=250.0,
+            two_theta=0.0,
+            exposure=0.5,
+            wavelength=0.9795,
+            start_angle=12.5,
+            delta_angle=0.25,
+            cutoff_value=1048500,
+            sensor_thickness=0.32,
+            geometry=Geometry(),
+            data=pixels,
+        )
+        raw_hdr = cbf.format_minicbf_header(frame)
+        self.assertEqual(len(raw_hdr), 4096)
+        parsed = cbf.parse_minicbf_header("PILATUS_1.2", raw_hdr.rstrip(b"\0").decode("utf-8"))
+        self.assertAlmostEqual(parsed["wavelength"], 0.9795, places=4)
+        self.assertAlmostEqual(parsed["distance"], 250.0, places=2)
+        self.assertAlmostEqual(parsed["start_angle"], 12.5, places=3)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "synth_0001.cbf"
+            cbf.CBFDataSet.save_frame(out_path, frame)
+
+            dset = DataSet.new_from_file(out_path)
+            numpy.testing.assert_array_equal(dset.frame.data, pixels)
+            self.assertAlmostEqual(dset.frame.wavelength, 0.9795, places=4)
+            self.assertAlmostEqual(dset.frame.distance, 250.0, places=2)
+
+            hdr_only = read_header(out_path)
+            self.assertNotIn("data", hdr_only)
+            self.assertAlmostEqual(hdr_only["wavelength"], 0.9795, places=4)
+
+
+class TestSyntheticHDF5AndNXmx(unittest.TestCase):
+    def test_eiger_hdf5_and_nxmx_unified(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            h5_path = Path(tmpdir) / "eiger_master.h5"
+            nxs_path = Path(tmpdir) / "beamline.nxs"
+            _create_synthetic_hdf5(h5_path, nxmx=False)
+            _create_synthetic_hdf5(nxs_path, nxmx=True)
+
+            # Eiger HDF5: explicit frame + context manager closes handle
+            with DataSet.new_from_file(h5_path, frame=2) as dset:
+                self.assertIsInstance(dset, HDF5DataSet)
+                self.assertEqual(dset.format, "HDF5")
+                self.assertEqual(dset.size, 3)
+                self.assertEqual(dset.index, 2)
+                self.assertAlmostEqual(dset.frame.start_angle, 10.2)
+                self.assertEqual(int(dset.frame.data[0, 0]), 20)
+                f3 = dset.get_frame(3)
+                self.assertAlmostEqual(f3.start_angle, 10.4)
+                self.assertEqual(int(f3.data[0, 0]), 30)
+            self.assertIsNone(dset.file)
+
+            # Backwards-compatible pseudo-path
+            with DataSet.new_from_file(f"{h5_path}/000003") as dset_pseudo:
+                self.assertEqual(dset_pseudo.index, 3)
+                self.assertEqual(int(dset_pseudo.frame.data[0, 0]), 30)
+
+            # NXmx via unified HDF5DataSet
+            with DataSet.new_from_file(nxs_path, frame=2) as nxs:
+                self.assertIsInstance(nxs, HDF5DataSet)
+                self.assertEqual(nxs.format, "NXmx")
+                self.assertEqual(nxs.frame.serial_number, "E-18-0100")
+                self.assertEqual(nxs.frame.cutoff_value, 100000)
+                self.assertAlmostEqual(nxs.frame.start_angle, 0.5)
+                self.assertEqual(int(nxs.frame.data[0, 0]), 20)
+
+            # Header-only read skips pixel data
+            hdr_only = read_header(nxs_path, frame=3)
+            self.assertNotIn("data", hdr_only)
+            self.assertEqual(hdr_only["format"], "NXmx")
+            self.assertAlmostEqual(hdr_only["start_angle"], 1.0)
+
+
+class TestStandaloneEigerStream(unittest.TestCase):
+    def test_eiger_stream_is_standalone_and_decodes_lz4(self):
+        import lz4.block
+
+        stream = EigerStream()
+        self.assertNotIsInstance(stream, DataSet)
+
+        preamble = json.dumps({"series": 7}).encode("utf-8")
+        header_info = json.dumps(
+            {
+                "description": "Eiger 9M",
+                "detector_number": "E-18-01",
+                "two_theta_start": 0.0,
+                "x_pixel_size": 0.000075,
+                "y_pixel_size": 0.000075,
+                "count_time": 0.05,
+                "wavelength": 0.98,
+                "detector_distance": 0.2,
+                "beam_center_x": 4.0,
+                "beam_center_y": 3.0,
+                "sensor_thickness": 0.00045,
+                "x_pixels_in_detector": 8,
+                "y_pixels_in_detector": 6,
+                "bit_depth_readout": 16,
+                "nframes_sum": 1,
+                "omega_start": 0.0,
+                "omega_increment": 0.25,
+                "nimages": 10,
+                "ntrigger": 1,
+            }
+        ).encode("utf-8")
+        stream.parse_header([preamble, header_info])
+        self.assertEqual(stream.name, "series-7")
+        self.assertEqual(stream.size, 10)
+
+        pixels = numpy.arange(48, dtype=numpy.uint16).reshape(6, 8)
+        compressed = lz4.block.compress(pixels.tobytes(), store_size=False)
+        img_info = json.dumps({"frame": 2}).encode("utf-8")
+        img_meta = json.dumps({"type": "uint16", "shape": [8, 6], "encoding": "lz4<"}).encode("utf-8")
+
+        frame = stream.parse_image([img_info, img_meta, compressed])
+        self.assertEqual(stream.index, 3)
+        self.assertAlmostEqual(frame.start_angle, 0.75)
+        numpy.testing.assert_array_equal(frame.data, pixels.view(numpy.int16))
+
+
+class TestSyntheticSFRM(unittest.TestCase):
+    @staticmethod
+    def _make_sfrm_bytes(
+        pixels: numpy.ndarray,
+        *,
+        fmt: int = 100,
+        version: int = 15,
+        hdrblks: int = 5,
+        npixelb: tuple[int, ...] = (2, 1),
+        noverfl: tuple[int, ...] = (-1, 0, 0),
+        extra_records: list[tuple[str, str]] | None = None,
+        overrides: dict[str, str] | None = None,
+        tables: bytes = b"",
+        trailing_after_eof: bytes = b"",
+    ) -> bytes:
+        h, w = pixels.shape
+        records: list[tuple[str, str]] = [
+            ("FORMAT", str(fmt)),
+            ("VERSION", str(version)),
+            ("HDRBLKS", str(hdrblks)),
+            ("TYPE", "UNWARPED"),
+            ("MODEL", "MACH3 [541-26-01] with KAPPA [49.99403]"),
+            ("NOVERFL", " ".join(str(v) for v in noverfl)),
+            ("NOVER64", "1 0 0"),
+            ("CUMULAT", "10.000000"),
+            ("ELAPSDA", "5.000000 5.000000"),
+            ("RANGE", "0.500000"),
+            ("START", "345.790009"),
+            ("INCREME", "0.500000"),
+            ("ANGLES", "344.500000 360.000000 345.790009 20.000000"),
+            ("NPIXELB", " ".join(str(v) for v in npixelb)),
+            ("NROWS", str(h)),
+            ("NCOLS", str(w)),
+            ("WORDORD", "0"),
+            ("LONGORD", "0"),
+            ("CENTER", f"1.0 2.0 {w / 2.0 + 0.5:.4f} {h / 2.0 - 0.25:.4f}"),
+            ("DISTANC", "5.000000 5.660000"),
+            ("COMPRES", "none"),
+            ("LINEAR", "1.000000 0.000000"),
+            ("WAVELEN", "1.541838 1.540560 1.544390 1.392220"),
+            ("AXIS", "3"),
+            ("DETTYPE", "CCD-LDI-PROTEUMF135 55.560000 0.660000 0 0.254000 0.050800 1"),
+            ("NEXP", "2 567 64 0 1"),
+            ("CCDPARM", "13.9 10.45 40.0 0.0 960000.0"),
+            ("AUTORNG", "0.0 0.0 0.0 0.0 960000.0"),
+        ]
+        if overrides:
+            merged: list[tuple[str, str]] = []
+            seen: set[str] = set()
+            for key, val in records:
+                if key in overrides:
+                    if overrides[key] is not None:
+                        merged.append((key, overrides[key]))
+                    seen.add(key)
+                else:
+                    merged.append((key, val))
+            for key, val in overrides.items():
+                if key not in seen and val is not None:
+                    merged.append((key, val))
+            records = merged
+        if extra_records:
+            records.extend(extra_records)
+
+        header = bytearray()
+        for key, val in records:
+            rec = f"{key:<7s}:{val}".encode("ascii")
+            header.extend(rec[:80].ljust(80, b" "))
+        header.extend(b"\x1a\x04")
+        if trailing_after_eof:
+            header.extend(trailing_after_eof)
+        header_len = hdrblks * 512
+        if len(header) > header_len:
+            raise ValueError("Synthetic header exceeds hdrblks * 512")
+        header.extend(b"." * (header_len - len(header)))
+
+        dtype_map = {1: "<u1", 2: "<u2", 4: "<u4"}
+        raw_pixels = numpy.asarray(pixels, dtype=dtype_map[npixelb[0]]).tobytes()
+        return bytes(header) + raw_pixels + tables
+
+    def test_format100_basic_series_header_and_extension_agnostic_identify(self):
+        pixels = numpy.arange(64, dtype=numpy.uint16).reshape(8, 8) + 100
+        raw1 = self._make_sfrm_bytes(pixels, overrides={"START": "10.0", "INCREME": "0.5"})
+        raw2 = self._make_sfrm_bytes(pixels + 5, overrides={"START": "10.5", "INCREME": "0.5"})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = Path(tmpdir) / "series_0001.sfrm"
+            p2 = Path(tmpdir) / "series_0002.sfrm"
+            p1.write_bytes(raw1)
+            p2.write_bytes(raw2)
+
+            with DataSet.new_from_file(p1) as dset:
+                self.assertEqual(list(dset.series), [1, 2])
+                frame = dset.frame
+                self.assertEqual(frame.format, "SFRM")
+                self.assertEqual(frame.detector, "CCD-LDI-PROTEUMF135")
+                self.assertEqual(frame.serial_number, "541-26-01")
+                self.assertEqual(frame.size, XYPair(8, 8))
+                expected_px = (10.0 / 55.56) * (512.0 / 8.0)
+                self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
+                self.assertAlmostEqual(frame.pixel_size.y, expected_px, places=6)
+                self.assertAlmostEqual(frame.distance, 56.6, places=6)
+                self.assertAlmostEqual(frame.center.x, 4.5, places=4)
+                self.assertAlmostEqual(frame.center.y, 8.0 - 3.75, places=4)
+                self.assertAlmostEqual(frame.wavelength, 1.541838, places=6)
+                self.assertAlmostEqual(frame.two_theta, -15.5, places=6)
+                self.assertAlmostEqual(frame.start_angle, 10.0, places=6)
+                self.assertAlmostEqual(frame.delta_angle, 0.5, places=6)
+                self.assertAlmostEqual(frame.exposure, 10.0, places=6)
+                self.assertAlmostEqual(frame.cutoff_value, 960000.0, places=4)
+                self.assertEqual(frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(frame.data, pixels.astype(numpy.int32))
+
+            hdr_only = read_header(p1, frame=2)
+            self.assertNotIn("data", hdr_only)
+            self.assertAlmostEqual(hdr_only["start_angle"], 10.5, places=6)
+
+            # Extension-agnostic identification (e.g., .001)
+            p_num = Path(tmpdir) / "legacy.001"
+            p_num.write_bytes(raw1)
+            with DataSet.new_from_file(p_num) as dset_num:
+                self.assertEqual(dset_num.frame.format, "SFRM")
+
+    @staticmethod
+    def _pad16(buf: bytes) -> bytes:
+        rem = len(buf) % 16
+        return buf if rem == 0 else buf + b"\x00" * (16 - rem)
+
+    def test_format100_1byte_chained_over16_and_over32_tables(self):
+        # 4x4 1-byte raster: two pixels == 255 -> over16 = [300, 65535]; over32 = [123456]
+        raster = numpy.array(
+            [
+                [10, 20, 255, 40],
+                [50, 60, 70, 80],
+                [90, 255, 110, 120],
+                [130, 140, 150, 160],
+            ],
+            dtype=numpy.uint8,
+        )
+        over16 = self._pad16(numpy.array([300, 65535], dtype="<u2").tobytes())
+        over32 = self._pad16(numpy.array([123456], dtype="<u4").tobytes())
+        raw = self._make_sfrm_bytes(
+            raster,
+            npixelb=(1, 1),
+            noverfl=(-1, 2, 1),
+            tables=over16 + over32,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_1b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                expected = raster.astype(numpy.int32)
+                expected[0, 2] = 300
+                expected[2, 1] = 123456
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, expected)
+
+    def test_format100_2byte_baseline_signed_underflow_and_over32(self):
+        # Baseline = 64; zeros are underflows (un-subtracted values: -5, 40), 65535 -> over32 = [70000]
+        # Non-zero pixels had baseline subtracted on disk, so decoder adds +64 to them
+        raster = numpy.array(
+            [
+                [0, 10, 20, 65535],
+                [30, 0, 40, 50],
+            ],
+            dtype=numpy.uint16,
+        )
+        under = self._pad16(numpy.array([-5, 40], dtype="<i1").tobytes())
+        over32 = self._pad16(numpy.array([70000], dtype="<u4").tobytes())
+        raw = self._make_sfrm_bytes(
+            raster,
+            npixelb=(2, 1),
+            noverfl=(2, 0, 1),
+            tables=under + over32,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_2b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                expected = numpy.array(
+                    [
+                        [-5, 74, 84, 70064],
+                        [94, 40, 104, 114],
+                    ],
+                    dtype=numpy.int32,
+                )
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, expected)
+
+    def test_format100_4byte_pixels(self):
+        raster = numpy.array([[0, 100000], [200000, 300000]], dtype=numpy.uint32)
+        raw = self._make_sfrm_bytes(raster, npixelb=(4, 0), noverfl=(-1, 0, 0))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "f100_4b_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                self.assertEqual(dset.frame.data.dtype, numpy.int32)
+                numpy.testing.assert_array_equal(dset.frame.data, raster.astype(numpy.int32))
+
+    def test_format86_ascii_overflows_and_dettype_distanc_fallbacks(self):
+        raster = numpy.array([[10, 255, 30], [255, 50, 60]], dtype=numpy.uint8)
+        # 16-byte ASCII entries: 9-char value + 7-char flat index (unsorted order)
+        ascii_table = f"{123456:9d}{3:7d}{98765:9d}{1:7d}".encode("ascii").ljust(512, b"\x00")
+        raw = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=7,
+            hdrblks=5,
+            npixelb=(1,),
+            noverfl=(2,),
+            overrides={
+                "DETTYPE": "CCD-PXL-2K",
+                "DISTANC": "6.000000",
+                "CENTER": "1.5 1.0",
+                "TYPE": "RAW",
+                "AUTORNG": None,
+                "CCDPARM": None,
+                "MODEL": "SMART",
+            },
+            tables=ascii_table,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "smart_0001.gfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                frame = dset.frame
+                self.assertEqual(frame.format, "SFRM")
+                self.assertEqual(frame.detector, "CCD-PXL-2K")
+                self.assertEqual(frame.serial_number, "00-000")
+                expected_px = (10.0 / 56.02) * (512.0 / 2.0)
+                self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
+                # DISTANC[0]=6.0 + CmToGrid(CCD-PXL-2K)=0.8 -> 68.0 mm
+                self.assertAlmostEqual(frame.distance, 68.0, places=6)
+                self.assertAlmostEqual(frame.center.x, 1.5, places=4)
+                self.assertAlmostEqual(frame.center.y, 2.0 - 1.0, places=4)
+                self.assertAlmostEqual(frame.cutoff_value, 65535.0, places=4)
+                expected = numpy.array([[10, 98765, 30], [123456, 50, 60]], dtype=numpy.int32)
+                numpy.testing.assert_array_equal(frame.data, expected)
+
+    def test_format86_v8_submnemonics_and_missing_dettype_default(self):
+        raster = numpy.ones((4, 4), dtype=numpy.uint16)
+        raw_v8 = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=8,
+            npixelb=(2,),
+            noverfl=(0,),
+            overrides={
+                "DETTYPE": "CCD-PXL PIXPERCM:80.0 CMTOGRID:0.75",
+                "DISTANC": "10.0",
+            },
+        )
+        raw_missing = self._make_sfrm_bytes(
+            raster,
+            fmt=86,
+            version=7,
+            npixelb=(2,),
+            noverfl=(0,),
+            overrides={"DETTYPE": None, "DISTANC": "10.0"},
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = Path(tmpdir) / "v8_0001.sfrm"
+            p2 = Path(tmpdir) / "mw_0001.sfrm"
+            p1.write_bytes(raw_v8)
+            p2.write_bytes(raw_missing)
+
+            h1 = read_header(p1)
+            self.assertAlmostEqual(h1["pixel_size"]["x"], (10.0 / 80.0) * (512.0 / 4.0), places=6)
+            self.assertAlmostEqual(h1["distance"], 107.5, places=6)
+
+            h2 = read_header(p2)
+            self.assertEqual(h2["detector"], "MULTIWIRE")
+            self.assertAlmostEqual(h2["pixel_size"]["x"], (10.0 / 47.5) * (512.0 / 4.0), places=6)
+            self.assertAlmostEqual(h2["distance"], 120.0, places=6)
+
+    def test_header_edge_cases_eof_non_mult5_hdrblks_and_multitoken_nrows(self):
+        raster = numpy.arange(16, dtype=numpy.uint16).reshape(4, 4)
+        # Put a bogus START record after the \x1a\x04 terminator to ensure parsing stops at EOF
+        stale_rec = f"{'START':<7s}:999.0".encode("ascii").ljust(80, b" ")
+        raw = self._make_sfrm_bytes(
+            raster,
+            hdrblks=6,  # not a multiple of 5 (valid in Format 100)
+            overrides={
+                "START": "42.0",
+                "NROWS": "4 1,-0.0014,",
+                "NCOLS": "4 1",
+            },
+            extra_records=[
+                ("CELL", "10.0 20.0 30.0 90.0 90.0"),
+                ("CELL", "120.0"),
+                ("DETPAR", "0 0 0 0.1 0.2"),
+                ("DETPAR", "-0.3"),
+            ],
+            trailing_after_eof=b" " * 78 + stale_rec,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "edge_0001.sfrm"
+            p.write_bytes(raw)
+            with DataSet.new_from_file(p) as dset:
+                self.assertEqual(dset.frame.size, XYPair(4, 4))
+                self.assertAlmostEqual(dset.frame.start_angle, 42.0, places=6)
+                numpy.testing.assert_array_equal(dset.frame.data, raster.astype(numpy.int32))
+
+        from mxio.formats.sfrm import _read_raw_header
+
+        fields, hdr_size = _read_raw_header(io.BytesIO(raw))
+        self.assertEqual(hdr_size, 6 * 512)
+        self.assertEqual(fields["CELL"].split(), ["10.0", "20.0", "30.0", "90.0", "90.0", "120.0"])
+        self.assertEqual(fields["DETPAR"].split(), ["0", "0", "0", "0.1", "0.2", "-0.3"])
+
+    def test_fail_fast_validation_errors(self):
+        from mxio.formats.sfrm import SFRMDataSet
+
+        raster = numpy.ones((4, 4), dtype=numpy.uint16)
+
+        bad_wordord = self._make_sfrm_bytes(raster, overrides={"WORDORD": "1"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_wordord))
+
+        bad_longord = self._make_sfrm_bytes(raster, overrides={"LONGORD": "1"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_longord))
+
+        bad_compres = self._make_sfrm_bytes(raster, overrides={"COMPRES": "lzw"})
+        with self.assertRaises(ValueError):
+            SFRMDataSet.parse_header_stream(io.BytesIO(bad_compres))
+
+        # Sentinel/table count mismatch (header claims 1 over32, raster has 0 pixels == 65535)
+        over32 = self._pad16(numpy.array([70000], dtype="<u4").tobytes())
+        mismatch = self._make_sfrm_bytes(raster, noverfl=(-1, 0, 1), tables=over32)
+        with self.assertRaises(ValueError):
+            SFRMDataSet().read_stream(io.BytesIO(mismatch))
+
+
+if __name__ == "__main__":
+    unittest.main()

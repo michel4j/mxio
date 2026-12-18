@@ -15,17 +15,17 @@ dependencies = [
     "hdf5plugin",
     "parsefire",
     "h5py",
-    "python-magic",
-    "pytz",
-    "pyyaml",
     "numpy",
-    "iso8601",
-    "lz4",
-    "pyzmq",
     "tifffile",
     "pycbf (>=0.9.6.7,<0.10.0.0)",
 ]
 requires-python = ">=3.9,<4.0"
+
+[project.optional-dependencies]
+stream = [
+    "lz4",
+    "pyzmq",
+]
 
 
 [project.urls]
@@ -39,8 +39,8 @@ HDF5 = "mxio.formats.hdf5"
 MARCCD = "mxio.formats.marccd"
 RAXIS = "mxio.formats.raxis"
 SMV = "mxio.formats.smv"
-NEXUS = "mxio.formats.nexus"
 MAR345 = "mxio.formats.mar345"
+SFRM = "mxio.formats.sfrm"
 
 [build-system]
 requires = ["hatchling", "uv-dynamic-versioning"]

@@ -1,78 +1,94 @@
+from __future__ import annotations
+
 import hashlib
 import json
+import logging
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Tuple, Union, Sequence, BinaryIO
+from typing import Any, Optional
 
-import lz4.block
-import lz4.frame
 import numpy
-import zmq
 from numpy.typing import NDArray
 
-from mxio import DataSet, XYPair, HeaderAttrs, ImageFrame
 from mxio.misc import bshuf
+from mxio.types import Geometry, ImageFrame, SIGNED_PIXEL_DTYPES, XYPair, build_frame
 
+logger = logging.getLogger(__name__)
 
-TYPES = {
-    'uint16': numpy.dtype(numpy.int16),
-    'uint32': numpy.dtype(numpy.int32),
-    'uint64': numpy.dtype(numpy.int64),
-    'int32': numpy.dtype(numpy.int32),
-    'int64': numpy.dtype(numpy.int32),
+__all__ = [
+    "EigerStream",
+    "TYPES",
+    "HEADER_FIELDS",
+    "CONVERTERS",
+]
+
+TYPES = SIGNED_PIXEL_DTYPES
+
+HEADER_FIELDS: dict[str, Any] = {
+    "detector": "description",
+    "serial_number": "detector_number",
+    "two_theta": "two_theta_start",
+    "pixel_size": ("x_pixel_size", "y_pixel_size"),
+    "exposure": "count_time",
+    "wavelength": "wavelength",
+    "distance": "detector_distance",
+    "center": ("beam_center_x", "beam_center_y"),
+    "sensor_thickness": "sensor_thickness",
+    "size": ("x_pixels_in_detector", "y_pixels_in_detector"),
+    "count_cutoff": ("bit_depth_readout", "nframes_sum"),
 }
 
-HEADER_FIELDS = {
-    'detector': 'description',
-    'serial_number': 'detector_number',
-    'two_theta': 'two_theta_start',
-    'pixel_size': ('x_pixel_size', 'y_pixel_size'),
-    'exposure': 'count_time',
-    'wavelength': 'wavelength',
-    'distance': 'detector_distance',
-    'center': ('beam_center_x', 'beam_center_y'),
-    'sensor_thickness': 'sensor_thickness',
-    'size': ('x_pixels_in_detector', 'y_pixels_in_detector'),
-    'count_cutoff': ('bit_depth_readout', 'nframes_sum'),
-}
-
-CONVERTERS = {
-    'pixel_size': lambda v: float(v) * 1000,
-    'exposure': float,
-    'wavelength': float,
-    'distance': lambda v: float(v) * 1000,
-    'center': float,
-    'num_frames': int,
-    'sensor_thickness': lambda v: float(v) * 1000,
-    'size': int,
+CONVERTERS: dict[str, Any] = {
+    "pixel_size": lambda v: float(v) * 1000.0,
+    "exposure": float,
+    "wavelength": float,
+    "distance": lambda v: float(v) * 1000.0,
+    "center": float,
+    "num_frames": int,
+    "sensor_thickness": lambda v: float(v) * 1000.0,
+    "size": int,
 }
 
 
-class EigerStream(DataSet):
-    global_header: dict
+class EigerStream:
+    """Standalone parser for live Eiger ZeroMQ multipart stream messages."""
 
-    @classmethod
-    def identify(cls, file: BinaryIO, extension: str) -> Tuple[str, ...]:
-        # does not support files so return empty tuple.
-        return ()
+    name: str
+    directory: Path
+    size: int
+    index: int
+    series: NDArray
+    identifier: str
+    global_header: dict[str, Any]
+    geometry: Optional[Geometry]
+    frame: Optional[ImageFrame]
 
-    def setup(self):
-        # dummy method, does nothing for Eiger Stream
-        pass
+    def __init__(self, directory: Optional[Path] = None) -> None:
+        self.name = ""
+        self.directory = Path() if directory is None else Path(directory)
+        self.size = 0
+        self.index = 0
+        self.series = numpy.array([], dtype=int)
+        self.identifier = ""
+        self.global_header = {}
+        self.geometry = None
+        self.frame = None
 
-    def read_file(self, filename: Union[str, Path]) -> Tuple[HeaderAttrs, NDArray]:
-        # dummy method, does nothing for Eiger Stream
-        raise RuntimeError("Eiger Stream does not support file reads.")
+    def set_frame(
+        self, header: dict[str, Any], data: Optional[NDArray], index: int = 1
+    ) -> ImageFrame:
+        frame = build_frame(header, data)
+        self.geometry = frame.geometry
+        self.frame = frame
+        self.index = index
+        return frame
 
-    def parse_header(self, message: Sequence[bytes]):
-        """
-        Read header information from Eiger Stream and update dataset header
-
-        :param message:  multipart message of htype 'dheader-1.0'
-        """
+    def parse_header(self, message: Sequence[bytes]) -> dict[str, Any]:
+        """Parse multipart ``dheader-1.0`` message and initialize stream metadata."""
         preamble = json.loads(message[0])
         info = json.loads(message[1])
 
-        metadata = {}
+        metadata: dict[str, Any] = {}
         for key, field in HEADER_FIELDS.items():
             converter = CONVERTERS.get(key, lambda v: v)
             try:
@@ -80,97 +96,78 @@ class EigerStream(DataSet):
                     metadata[key] = converter(info[field])
                 else:
                     metadata[key] = tuple(converter(info[sub_field]) for sub_field in field)
-            except ValueError:
+            except (ValueError, KeyError, TypeError):
                 pass
 
-        # try to find oscillation axis and parameters as first non-zero average
-        for axis in ['chi', 'kappa', 'omega', 'phi']:
-            if info.get('{}_increment'.format(axis), 0) > 0:
-                metadata['start_angle'] = info['{}_start'.format(axis)]
-                metadata['delta_angle'] = info['{}_increment'.format(axis)]
+        for axis in ("chi", "kappa", "omega", "phi"):
+            if info.get(f"{axis}_increment", 0) > 0:
+                metadata["start_angle"] = info[f"{axis}_start"]
+                metadata["delta_angle"] = info[f"{axis}_increment"]
                 break
 
-        metadata['count_cutoff'] = 2**metadata['count_cutoff'][0] * metadata['count_cutoff'][1]
+        if "count_cutoff" in metadata:
+            metadata["count_cutoff"] = (
+                2 ** metadata["count_cutoff"][0] * metadata["count_cutoff"][1]
+            )
 
         self.name = f'series-{preamble["series"]}'
-        self.size = info['nimages'] * info['ntrigger']
-        self.series = numpy.arange(self.size) + 1
+        self.size = int(info["nimages"]) * int(info["ntrigger"])
+        self.series = numpy.arange(self.size, dtype=int) + 1
         self.global_header = metadata
         self.identifier = hashlib.blake2s(
-            bytes(self.directory) + self.name.encode('utf-8'), digest_size=16
+            bytes(self.directory) + self.name.encode("utf-8"), digest_size=16
         ).hexdigest()
+        return metadata
 
-    def parse_image(self, message: Sequence[bytes]):
-        """
-        Parse image information from Eiger Stream state
-
-        :param message:  multipart message from stream of htype='dimage-1.0'
-
-        :returns: tuple of metadata, data
-            metadata - information about the frame
-            data - 2D array representing the image data
-        """
-
+    def parse_image(self, message: Sequence[bytes]) -> ImageFrame:
+        """Parse multipart ``dimage-1.0`` message and update ``self.frame``."""
         info = json.loads(message[0])
         metadata = json.loads(message[1])
         img_data = message[2]
 
-        data_type = numpy.dtype(metadata['type'])
-        shape = metadata['shape'][::-1]
-        size = numpy.prod(shape)
-        data_type = data_type.newbyteorder(metadata['encoding'][-1]) if metadata['encoding'][-1] in ['<', '>'] else data_type
-        index = int(info['frame']) + 1
-        header = {
-            'format': 'Eiger Stream',
-            'detector': self.global_header['detector'],
-            'two_theta': self.global_header['two_theta'],
-            'pixel_size': XYPair(*self.global_header['pixel_size']),
-            'size': XYPair(*self.global_header['size']),
-            'exposure': self.global_header['exposure'],
-            'cutoff_value': 2.8e6, #self.global_header['count_cutoff'],
-            'filename': self.name,
-            'wavelength': self.global_header['wavelength'],
-            'distance': self.global_header['distance'],
-            'center': XYPair(*self.global_header['center']),
-            'start_angle': self.global_header['start_angle'] + index * self.global_header['delta_angle'],
-            'delta_angle': self.global_header['delta_angle'],
-            'sensor_thickness': self.global_header['sensor_thickness'],
+        data_type = numpy.dtype(metadata["type"])
+        shape = tuple(metadata["shape"][::-1])
+        size = int(numpy.prod(shape))
+        encoding = metadata["encoding"]
+        if encoding[-1] in ("<", ">"):
+            data_type = data_type.newbyteorder(encoding[-1])
+
+        index = int(info["frame"]) + 1
+        header: dict[str, Any] = {
+            "format": "Eiger Stream",
+            "detector": self.global_header["detector"],
+            "two_theta": self.global_header["two_theta"],
+            "pixel_size": XYPair(*self.global_header["pixel_size"]),
+            "size": XYPair(*self.global_header["size"]),
+            "exposure": self.global_header["exposure"],
+            "cutoff_value": 2.8e6,
+            "filename": self.name,
+            "wavelength": self.global_header["wavelength"],
+            "distance": self.global_header["distance"],
+            "center": XYPair(*self.global_header["center"]),
+            "start_angle": self.global_header["start_angle"]
+            + index * self.global_header["delta_angle"],
+            "delta_angle": self.global_header["delta_angle"],
+            "sensor_thickness": self.global_header["sensor_thickness"],
         }
 
-
+        data: Optional[NDArray]
         try:
-            if metadata['encoding'].startswith('lz4'):
-                arr_bytes = lz4.block.decompress(img_data, uncompressed_size=size * data_type.itemsize)
+            if encoding.startswith("lz4"):
+                import lz4.block
+
+                arr_bytes = lz4.block.decompress(
+                    img_data, uncompressed_size=size * data_type.itemsize
+                )
                 raw_data = numpy.frombuffer(arr_bytes, dtype=data_type).reshape(*shape)
-            elif metadata['encoding'].startswith('bs'):
+            elif encoding.startswith("bs"):
                 raw_data = bshuf.decompress_lz4(img_data[12:], shape, data_type)
             else:
-                raise RuntimeError(f'Unknown encoding {metadata["encoding"]}')
-            data = raw_data.view(TYPES[metadata['type']])
-        except Exception as e:
-            print(f'Error parsing frame data {e}')
+                raise RuntimeError(f"Unknown encoding {encoding}")
+            signed_dtype = TYPES.get(metadata["type"], raw_data.dtype)
+            data = raw_data.view(signed_dtype)
+        except Exception as exc:
+            logger.error("Error parsing frame data: %s", exc)
             data = None
 
-        self.set_frame(header, data, index)
-
-
-def multiplexer(address, port):
-    """
-    Proxies the PUSH/PULL Stream from address and publishes it as a PUB/SUB Stream through port.
-    This allows multiple ZMQ clients to access the same data.
-    """
-
-    context = zmq.Context()
-    backend = context.socket(zmq.PULL)
-    frontend = context.socket(zmq.PUB)
-
-    try:
-        backend.connect(address)
-        frontend.bind(f"tcp://*:{port}")
-
-        print(f'Starting ZMQ PULL Multiplexer proxying messages from {address} to {port} ...')
-        zmq.device(zmq.STREAMER, frontend, backend)
-    finally:
-        frontend.close()
-        backend.close()
-        context.term()
+        return self.set_frame(header, data, index)
