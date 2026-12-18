@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,41 +9,52 @@ from mxio.formats.cbf import CBFDataSet
 
 
 def _find_real_data_dir() -> Path | None:
-    for candidate in (Path("/data/Xtal/tests"), Path("/home/michel/Work/Test-Data")):
+    for candidate in (Path("/data/xtal/tests"), Path.home() / "Work" / "Test-Data"):
         if candidate.exists():
             return candidate
     return None
 
 
+def _find_test_data(path: Path, regex: str) -> Path | None:
+    pattern = re.compile(regex)
+    if not path.exists():
+        return None
+    for file_path in path.iterdir():
+        if pattern.match(file_path.name):
+            return file_path
+    return None
+
 REAL_DATA_DIR = _find_real_data_dir()
+TEST_DATA_REGEX = {
+    "marccd": r"^.*_\d+\.img$",
+    "smv": r"^.*_\d+\.img$",
+    "cbf": r"^.*_\d+\.cbf$",
+    "raxis": r"^.*_\d+\.osc$",
+    "hdf5": r"^.*_master.h5$",
+    "nexus": r"^.*\.nxs$",
+    "mar345": r"^.*_\d+\.mar2300$",
+}
 
 
 @unittest.skipUnless(REAL_DATA_DIR is not None, "Local beamline test data directory not available")
 class DatasetTestCases(unittest.TestCase):
     def setUp(self) -> None:
-        if REAL_DATA_DIR == Path("/data/Xtal/tests"):
-            self.test_data = {
-                "marccd": REAL_DATA_DIR / "marccd" / "marccd_001.img",
-                "smv": REAL_DATA_DIR / "smv" / "smv_1_002.img",
-                "cbf": REAL_DATA_DIR / "cbf" / "minicbf_0898.cbf",
-                "raxis": REAL_DATA_DIR / "raxis" / "lysozyme_0111060520.osc",
-                "hdf5": REAL_DATA_DIR / "hdf5" / "lysotest5_data_000028.h5",
-                "nexus": REAL_DATA_DIR / "nexus" / "Mtb_MTR_std_pfGDR_8_2.nxs",
-                "mar345": REAL_DATA_DIR / "mar345" / "example.mar2300",
-            }
-        else:
-            self.test_data = {
-                "marccd": REAL_DATA_DIR / "marccd" / "insulin_001.img",
-                "smv": REAL_DATA_DIR / "smv" / "ALS831_lyso_Gd_010.img",
-                "cbf": REAL_DATA_DIR / "cbf" / "thaumatin_0001.cbf",
-                "raxis": REAL_DATA_DIR / "raxis" / "lysozyme_0111060100.osc",
-                "hdf5": REAL_DATA_DIR / "hdf5" / "thau_8_master.h5",
-                "nexus": REAL_DATA_DIR / "nexus" / "xtal_1_5.nxs",
-                "mar345": REAL_DATA_DIR / "mar345" / "VTA_01_003.mar2300",
-            }
+        self.test_data = {
+            "marccd": _find_test_data(REAL_DATA_DIR / "marccd", TEST_DATA_REGEX["marccd"]),
+            "smv": _find_test_data(REAL_DATA_DIR / "smv", TEST_DATA_REGEX["smv"]),
+            "cbf": _find_test_data(REAL_DATA_DIR / "cbf", TEST_DATA_REGEX["cbf"]),
+            "raxis": _find_test_data(REAL_DATA_DIR / "raxis", TEST_DATA_REGEX["raxis"]),
+            "hdf5": _find_test_data(REAL_DATA_DIR / "hdf5", TEST_DATA_REGEX["hdf5"]),
+            "nexus": _find_test_data(REAL_DATA_DIR / "nexus", TEST_DATA_REGEX["nexus"]),
+            "mar345": _find_test_data(REAL_DATA_DIR / "mar345", TEST_DATA_REGEX["mar345"]),
+        }
 
     def _assert_valid_format(self, key: str, *, export_cbf: bool = True) -> None:
+
         path = self.test_data[key]
+        if not path or not path.exists():
+            self.skipTest(f"Test data for {key} format not found in {REAL_DATA_DIR}")
+
         with DataSet.new_from_file(path) as dset:
             self.assertIsNotNone(dset.frame)
             frame = dset.frame
