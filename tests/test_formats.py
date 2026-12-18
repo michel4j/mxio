@@ -24,6 +24,7 @@ def _find_test_data(path: Path, regex: str) -> Path | None:
             return file_path
     return None
 
+
 REAL_DATA_DIR = _find_real_data_dir()
 TEST_DATA_REGEX = {
     "marccd": r"^.*_\d+\.img$",
@@ -33,6 +34,7 @@ TEST_DATA_REGEX = {
     "hdf5": r"^.*_master.h5$",
     "nexus": r"^.*\.nxs$",
     "mar345": r"^.*_\d+\.mar2300$",
+    "sfrm": r"^.*_\d+\.sfrm$",
 }
 
 
@@ -47,6 +49,7 @@ class DatasetTestCases(unittest.TestCase):
             "hdf5": _find_test_data(REAL_DATA_DIR / "hdf5", TEST_DATA_REGEX["hdf5"]),
             "nexus": _find_test_data(REAL_DATA_DIR / "nexus", TEST_DATA_REGEX["nexus"]),
             "mar345": _find_test_data(REAL_DATA_DIR / "mar345", TEST_DATA_REGEX["mar345"]),
+            "sfrm": _find_test_data(REAL_DATA_DIR / "sfrm", TEST_DATA_REGEX["sfrm"]),
         }
 
     def _assert_valid_format(self, key: str, *, export_cbf: bool = True) -> None:
@@ -94,6 +97,9 @@ class DatasetTestCases(unittest.TestCase):
 
     def test_mar345_format(self):
         self._assert_valid_format("mar345")
+
+    def test_sfrm_format(self):
+        self._assert_valid_format("sfrm")
 
 
 if __name__ == "__main__":
