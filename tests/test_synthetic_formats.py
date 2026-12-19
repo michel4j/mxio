@@ -449,6 +449,7 @@ class TestSyntheticHDF5AndNXmx(unittest.TestCase):
             # Verify on-disk NXmx / McStas / relative link / dtype invariants
             with h5py.File(master_path, "r") as h5f:
                 self.assertEqual(h5f["/entry/definition"][()], b"NXmx")
+                self.assertEqual(h5f["/entry/instrument/detector/sensor_material"][()], b"Si")
                 link = h5f.get("/entry/data/data_000001", getlink=True)
                 self.assertIsInstance(link, h5py.ExternalLink)
                 self.assertEqual(link.filename, "run_data_000001.h5")
@@ -558,6 +559,7 @@ class TestSyntheticHDF5AndNXmx(unittest.TestCase):
                 numpy.testing.assert_array_equal(dset.series, numpy.array([1, 2, 3, 10, 11]))
                 self.assertEqual(dset.size, 5)
                 self.assertEqual(dset.index, 1)
+                self.assertEqual(dset.frame.sensor_thickness, 0.0)
                 self.assertAlmostEqual(dset.get_frame(10).start_angle, 5.0)
                 self.assertEqual(int(dset.get_frame(10).data[0, 0]), 10)
                 self.assertAlmostEqual(dset.get_frame(11).start_angle, 5.5)

@@ -412,6 +412,7 @@ def _write_master_file(
         by.attrs["units"] = b"pixels"
         st = detector.create_dataset("sensor_thickness", data=sensor_thickness_m)
         st.attrs["units"] = b"m"
+        detector.create_dataset("sensor_material", data=b"Si")
 
         det_spec = detector.create_group("detectorSpecific")
         det_spec.create_dataset("x_pixels_in_detector", data=int(first_frame.size.x))
