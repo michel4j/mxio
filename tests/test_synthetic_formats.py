@@ -9,7 +9,7 @@ import h5py
 import numpy
 import tifffile
 
-from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header
+from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header, save_dataset
 from mxio.formats import cbf
 from mxio.formats.eiger import EigerStream
 from mxio.formats.hdf5 import HDF5DataSet
@@ -407,6 +407,179 @@ class TestSyntheticHDF5AndNXmx(unittest.TestCase):
             self.assertNotIn("data", hdr_only)
             self.assertEqual(hdr_only["format"], "NXmx")
             self.assertAlmostEqual(hdr_only["start_angle"], 1.0)
+
+    def test_save_dataset_nxmx_round_trip_and_mcstas_geometry(self):
+        geom = Geometry(
+            detector=((0.98, 0.1, 0.17), (-0.1, 0.99, 0.05)),
+            goniometer=(0.0, 1.0, 0.0),
+            beam=(0.02, -0.01, 0.9997),
+            polarization=(1.0, 0.0, 0.0),
+        )
+        frames = [
+            ImageFrame(
+                detector="Custom Detector",
+                format="SMV",
+                filename=f"run_{i:04d}.img",
+                pixel_size=XYPair(0.075, 0.075),
+                center=XYPair(8.5, 6.25),
+                size=XYPair(16, 12),
+                distance=180.0,
+                two_theta=12.5,
+                exposure=0.25,
+                wavelength=1.05,
+                start_angle=-0.5 + i * 1.0,  # symmetric around 0.0 for 2 frames
+                delta_angle=1.0,
+                cutoff_value=50000,
+                geometry=geom,
+                serial_number="SN-42",
+                sensor_thickness=0.45,
+                data=numpy.full((12, 16), 100 + i * 10, dtype=numpy.int32),
+            )
+            for i in range(2)
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            master_path = Path(tmpdir) / "run_master.h5"
+            out = save_dataset(master_path, frames)
+            self.assertEqual(out, master_path)
+            chunk_path = Path(tmpdir) / "run_data_000001.h5"
+            self.assertTrue(master_path.exists())
+            self.assertTrue(chunk_path.exists())
+
+            # Verify on-disk NXmx / McStas / relative link / dtype invariants
+            with h5py.File(master_path, "r") as h5f:
+                self.assertEqual(h5f["/entry/definition"][()], b"NXmx")
+                link = h5f.get("/entry/data/data_000001", getlink=True)
+                self.assertIsInstance(link, h5py.ExternalLink)
+                self.assertEqual(link.filename, "run_data_000001.h5")
+                self.assertEqual(link.path, "/entry/data/data")
+                fast_vec = h5f["/entry/instrument/detector/module/fast_pixel_direction"].attrs["vector"]
+                numpy.testing.assert_allclose(fast_vec, [-0.98, -0.1, 0.17])
+                gonio_vec = h5f["/entry/sample/transformations/omega"].attrs["vector"]
+                numpy.testing.assert_allclose(gonio_vec, [0.0, -1.0, 0.0])
+
+            with h5py.File(chunk_path, "r") as cf:
+                self.assertEqual(cf["/entry/data/data"].dtype, numpy.int32)
+                self.assertEqual(int(cf["/entry/data/data"].attrs["image_nr_low"]), 1)
+                self.assertEqual(int(cf["/entry/data/data"].attrs["image_nr_high"]), 2)
+
+            # Read back and verify lossless round-trip including symmetric omega crossing 0
+            with DataSet.new_from_file(master_path, frame=1) as dset:
+                self.assertIsInstance(dset, HDF5DataSet)
+                self.assertEqual(dset.format, "NXmx")
+                self.assertEqual(dset.size, 2)
+                numpy.testing.assert_array_equal(dset.series, numpy.array([1, 2]))
+                self.assertAlmostEqual(dset.frame.distance, 180.0)
+                self.assertAlmostEqual(dset.frame.pixel_size.x, 0.075)
+                self.assertAlmostEqual(dset.frame.sensor_thickness, 0.45)
+                self.assertAlmostEqual(dset.frame.two_theta, 12.5)
+                self.assertAlmostEqual(dset.frame.start_angle, -0.5)
+                self.assertAlmostEqual(dset.frame.delta_angle, 1.0)
+                self.assertEqual(dset.frame.serial_number, "SN-42")
+                self.assertEqual(dset.frame.cutoff_value, 50000)
+                self.assertEqual(int(dset.frame.data[0, 0]), 100)
+                numpy.testing.assert_allclose(dset.frame.geometry.detector[0], geom.detector[0])
+                numpy.testing.assert_allclose(dset.frame.geometry.detector[1], geom.detector[1])
+                numpy.testing.assert_allclose(dset.frame.geometry.goniometer, geom.goniometer)
+                numpy.testing.assert_allclose(dset.frame.geometry.beam, geom.beam)
+                numpy.testing.assert_allclose(dset.frame.geometry.polarization, geom.polarization)
+
+                f2 = dset.get_frame(2)
+                self.assertAlmostEqual(f2.start_angle, 0.5)
+                self.assertEqual(int(f2.data[0, 0]), 110)
+
+            # Overwrite protection
+            with self.assertRaises(FileExistsError):
+                save_dataset(master_path, frames)
+            save_dataset(master_path, frames, overwrite=True)
+
+    def test_save_dataset_multichunk_sparse_sweeps_and_options(self):
+        class _SparseMemDataSet(DataSet):
+            def __init__(self, frames_by_idx: dict[int, ImageFrame]):
+                super().__init__()
+                self._frames = frames_by_idx
+                self.series = numpy.array(sorted(frames_by_idx), dtype=int)
+                self.size = len(self.series)
+
+            def setup(self) -> None:
+                pass
+
+            def _load_frame(self, index: int):
+                f = self._frames[index]
+                return {}, f.data
+
+            @classmethod
+            def identify(cls, file, extension):
+                return ()
+
+            def get_frame(self, index: int):
+                return self._frames.get(index)
+
+        def _make_frame(val: int, angle: float, dtype=numpy.uint16) -> ImageFrame:
+            return ImageFrame(
+                detector="TestDet",
+                format="SMV",
+                filename=f"f_{val}.img",
+                pixel_size=XYPair(0.1, 0.1),
+                center=XYPair(4.0, 4.0),
+                size=XYPair(8, 8),
+                distance=100.0,
+                two_theta=0.0,
+                exposure=0.1,
+                wavelength=1.0,
+                start_angle=angle,
+                delta_angle=0.5,
+                cutoff_value=65000,
+                geometry=Geometry(),
+                data=numpy.full((8, 8), val, dtype=dtype),
+            )
+
+        sparse = _SparseMemDataSet(
+            {
+                1: _make_frame(1, 0.0),
+                2: _make_frame(2, 0.5),
+                3: _make_frame(3, 1.0),
+                10: _make_frame(10, 5.0),
+                11: _make_frame(11, 5.5),
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Sparse sweeps + frames_per_file=2 -> data_000001 (1..2), data_000002 (3..3), data_000003 (10..11)
+            master_path = Path(tmpdir) / "sparse_master.h5"
+            HDF5DataSet.save_dataset(
+                master_path, sparse, frames_per_file=2, compression="gzip"
+            )
+            self.assertTrue((Path(tmpdir) / "sparse_data_000001.h5").exists())
+            self.assertTrue((Path(tmpdir) / "sparse_data_000002.h5").exists())
+            self.assertTrue((Path(tmpdir) / "sparse_data_000003.h5").exists())
+
+            with DataSet.new_from_file(master_path) as dset:
+                numpy.testing.assert_array_equal(dset.series, numpy.array([1, 2, 3, 10, 11]))
+                self.assertEqual(dset.size, 5)
+                self.assertEqual(dset.index, 1)
+                self.assertAlmostEqual(dset.get_frame(10).start_angle, 5.0)
+                self.assertEqual(int(dset.get_frame(10).data[0, 0]), 10)
+                self.assertAlmostEqual(dset.get_frame(11).start_angle, 5.5)
+                self.assertIsNone(dset.get_frame(5))
+
+            hdr_10 = read_header(master_path, frame=10)
+            self.assertAlmostEqual(hdr_10["start_angle"], 5.0)
+
+            # Eiger HDF5 schema + uncompressed + float32 dtype preserved
+            eiger_path = Path(tmpdir) / "eiger_out.h5"
+            f_float = _make_frame(7, 2.0, dtype=numpy.float32)
+            save_dataset(eiger_path, [f_float], schema="hdf5", compression=None)
+            with h5py.File(Path(tmpdir) / "eiger_out_data_000001.h5", "r") as cf:
+                self.assertEqual(cf["/entry/data/data"].dtype, numpy.float32)
+                self.assertIsNone(cf["/entry/data/data"].compression)
+            with DataSet.new_from_file(eiger_path) as edset:
+                self.assertEqual(edset.format, "HDF5")
+                self.assertEqual(int(edset.frame.data[0, 0]), 7)
+
+            # Empty input raises ValueError
+            with self.assertRaises(ValueError):
+                save_dataset(Path(tmpdir) / "empty.h5", [])
 
 
 class TestStandaloneEigerStream(unittest.TestCase):

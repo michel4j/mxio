@@ -2,18 +2,20 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
+from os import PathLike
 from pathlib import Path
 from typing import Any, BinaryIO, Optional, Union
 
 import h5py
-import hdf5plugin  # noqa: F401 - registers bitshuffle/lz4 HDF5 filters
+import hdf5plugin
 import numpy
 from numpy.typing import NDArray
 
-from mxio.dataset import ContainerDataSet
-from mxio.sweep import split_frame_path
-from mxio.types import SIGNED_PIXEL_DTYPES, XYPair, build_frame
+from mxio.dataset import ContainerDataSet, DataSet
+from mxio.sweep import compress_sweeps, split_frame_path
+from mxio.types import Geometry, ImageFrame, SIGNED_PIXEL_DTYPES, XYPair, build_frame
 
 logger = logging.getLogger(__name__)
 
@@ -205,23 +207,28 @@ def _parse_hdf5_header(
             pass
 
     start_angles: NDArray = numpy.array([0.0], dtype=float)
+    active_axis = "omega"
     for axis in ("omega", "phi", "chi", "kappa"):
         try:
             angles = _extract_field(
                 h5file, schema.oscillation_fields["start"].format(axis), array=True
             )
-            value_varies = angles.mean() != 0.0 and numpy.diff(angles).sum() != 0
+            value_varies = len(angles) > 1 and bool(numpy.any(numpy.diff(angles) != 0))
             if len(angles) == 1 or value_varies:
+                active_axis = axis
                 start_angles = numpy.asarray(angles, dtype=float)
                 delta = _extract_field(
                     h5file, schema.oscillation_fields["delta"].format(axis), array=True
                 )
                 header["start_angle"] = float(start_angles[0])
                 header["delta_angle"] = float(numpy.asarray(delta).flat[0])
-                header["two_theta"] = 0.0
                 break
         except KeyError:
             pass
+
+    geometry = _parse_nxmx_geometry(h5file, schema, active_axis)
+    if geometry is not None:
+        header["geometry"] = geometry
 
     header["size"] = XYPair(*header["size"])
     header["pixel_size"] = XYPair(*header["pixel_size"])
@@ -229,8 +236,287 @@ def _parse_hdf5_header(
     return header, start_angles
 
 
+def _to_mcstas(vec: tuple[float, float, float]) -> numpy.ndarray:
+    """Convert an mxio vector to the NXmx McStas frame (negating x and y)."""
+    return numpy.array([-float(vec[0]), -float(vec[1]), float(vec[2])], dtype=float)
+
+
+def _from_mcstas(vec: Any) -> tuple[float, float, float]:
+    """Convert an NXmx McStas-frame vector back to the mxio frame."""
+    arr = numpy.asarray(vec, dtype=float).ravel()
+    return (-float(arr[0]), -float(arr[1]), float(arr[2]))
+
+
+def _parse_nxmx_geometry(
+    h5file: h5py.File,
+    schema: HDF5Schema,
+    axis_name: str,
+) -> Optional[Geometry]:
+    """Read Geometry vectors from NXmx/HDF5 metadata if any are present."""
+    found = False
+    fast_vec: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    slow_vec: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    goniometer_vec: tuple[float, float, float] = (1.0, 0.0, 0.0)
+    beam_vec: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    polarization_vec: tuple[float, float, float] = (0.0, 1.0, 0.0)
+
+    module_path = "/entry/instrument/detector/module"
+    if module_path in h5file:
+        module = h5file[module_path]
+        if "fast_pixel_direction" in module and "vector" in module["fast_pixel_direction"].attrs:
+            fast_vec = _from_mcstas(module["fast_pixel_direction"].attrs["vector"])
+            found = True
+        if "slow_pixel_direction" in module and "vector" in module["slow_pixel_direction"].attrs:
+            slow_vec = _from_mcstas(module["slow_pixel_direction"].attrs["vector"])
+            found = True
+
+    axis_path = schema.oscillation_fields["start"].format(axis_name)
+    if axis_path in h5file and "vector" in h5file[axis_path].attrs:
+        goniometer_vec = _from_mcstas(h5file[axis_path].attrs["vector"])
+        found = True
+
+    beam_path = "/entry/instrument/beam"
+    if beam_path in h5file:
+        beam_group = h5file[beam_path]
+        if "direction" in beam_group:
+            beam_vec = _from_mcstas(beam_group["direction"][()])
+            found = True
+        if "polarization" in beam_group:
+            polarization_vec = _from_mcstas(beam_group["polarization"][()])
+            found = True
+
+    if not found:
+        return None
+    return Geometry(
+        detector=(fast_vec, slow_vec),
+        goniometer=goniometer_vec,
+        beam=beam_vec,
+        polarization=polarization_vec,
+    )
+
+
 def _select_schema(tags: tuple[str, ...]) -> HDF5Schema:
     return NXMX_SCHEMA if "NEXUS" in tags else EIGER_HDF5_SCHEMA
+
+
+def _schema_by_name(name: str) -> HDF5Schema:
+    normalized = name.lower()
+    if normalized == "nxmx":
+        return NXMX_SCHEMA
+    if normalized == "hdf5":
+        return EIGER_HDF5_SCHEMA
+    raise ValueError(f"Unsupported schema {name!r}; expected 'nxmx' or 'hdf5'")
+
+
+def _data_file_prefix(master_path: Path) -> str:
+    """Derive chunk filename prefix from a master HDF5/NXmx path."""
+    stem = master_path.stem
+    for suffix in ("_master", "-master", ".master"):
+        if stem.endswith(suffix):
+            stripped = stem[: -len(suffix)]
+            if stripped:
+                return stripped
+    return stem
+
+
+def _compression_kwargs(
+    compression: Optional[str], shape: tuple[int, int, int]
+) -> dict[str, Any]:
+    if compression is None:
+        return {}
+    if compression == "bitshuffle":
+        return {
+            **hdf5plugin.Bitshuffle(cname="lz4"),
+            "chunks": (1, shape[1], shape[2]),
+        }
+    if compression == "gzip":
+        return {
+            "compression": "gzip",
+            "chunks": (1, shape[1], shape[2]),
+        }
+    raise ValueError(
+        f"Unsupported compression {compression!r}; expected 'bitshuffle', 'gzip', or None"
+    )
+
+
+def _write_chunk_file(
+    chunk_path: Path,
+    frames: list[ImageFrame],
+    low_index: int,
+    high_index: int,
+    compression: Optional[str],
+) -> None:
+    arrays = [f.data for f in frames]
+    if any(a is None for a in arrays):
+        raise ValueError("Cannot save ImageFrame with no pixel data")
+    stack = numpy.stack(arrays, axis=0)
+    ds_kwargs = _compression_kwargs(compression, stack.shape)
+    with h5py.File(chunk_path, "w") as chunk_file:
+        data_group = chunk_file.create_group("/entry/data")
+        data_group.attrs["NX_class"] = b"NXdata"
+        ds = data_group.create_dataset("data", data=stack, **ds_kwargs)
+        ds.attrs["image_nr_low"] = int(low_index)
+        ds.attrs["image_nr_high"] = int(high_index)
+
+
+def _write_master_file(
+    master_path: Path,
+    first_frame: ImageFrame,
+    start_angles: list[float],
+    section_links: list[tuple[str, str]],
+    schema: HDF5Schema,
+) -> None:
+    is_nxmx = schema is NXMX_SCHEMA
+    geom = first_frame.geometry
+    pixel_size_x_m = float(first_frame.pixel_size.x) / 1000.0
+    pixel_size_y_m = float(first_frame.pixel_size.y) / 1000.0
+    distance_m = float(first_frame.distance) / 1000.0
+    sensor_thickness_m = float(first_frame.sensor_thickness or 0.0) / 1000.0
+
+    with h5py.File(master_path, "w") as h5f:
+        h5f.attrs["default"] = b"entry"
+        entry = h5f.create_group("/entry")
+        entry.attrs["NX_class"] = b"NXentry"
+        entry.attrs["default"] = b"data"
+        if is_nxmx:
+            entry.create_dataset("definition", data=b"NXmx")
+
+        instrument = entry.create_group("instrument")
+        instrument.attrs["NX_class"] = b"NXinstrument"
+
+        beam = instrument.create_group("beam")
+        beam.attrs["NX_class"] = b"NXbeam"
+        wl = beam.create_dataset("incident_wavelength", data=float(first_frame.wavelength))
+        wl.attrs["units"] = b"angstrom"
+        beam.create_dataset("direction", data=_to_mcstas(geom.beam))
+        beam.create_dataset("polarization", data=_to_mcstas(geom.polarization))
+
+        detector = instrument.create_group("detector")
+        detector.attrs["NX_class"] = b"NXdetector"
+        detector.create_dataset("description", data=first_frame.detector.encode("utf-8"))
+        sn_field = "serial_number" if is_nxmx else "detector_number"
+        detector.create_dataset(
+            sn_field, data=str(first_frame.serial_number).encode("utf-8")
+        )
+        px = detector.create_dataset("x_pixel_size", data=pixel_size_x_m)
+        px.attrs["units"] = b"m"
+        py = detector.create_dataset("y_pixel_size", data=pixel_size_y_m)
+        py.attrs["units"] = b"m"
+        ct = detector.create_dataset("count_time", data=float(first_frame.exposure))
+        ct.attrs["units"] = b"s"
+        dd = detector.create_dataset("detector_distance", data=distance_m)
+        dd.attrs["units"] = b"m"
+        bx = detector.create_dataset("beam_center_x", data=float(first_frame.center.x))
+        bx.attrs["units"] = b"pixels"
+        by = detector.create_dataset("beam_center_y", data=float(first_frame.center.y))
+        by.attrs["units"] = b"pixels"
+        st = detector.create_dataset("sensor_thickness", data=sensor_thickness_m)
+        st.attrs["units"] = b"m"
+
+        det_spec = detector.create_group("detectorSpecific")
+        det_spec.create_dataset("x_pixels_in_detector", data=int(first_frame.size.x))
+        det_spec.create_dataset("y_pixels_in_detector", data=int(first_frame.size.y))
+        if is_nxmx:
+            detector.create_dataset("saturation_value", data=int(first_frame.cutoff_value))
+        else:
+            det_spec.create_dataset(
+                "countrate_correction_count_cutoff", data=int(first_frame.cutoff_value)
+            )
+
+        det_gonio = detector.create_group("goniometer")
+        tt = det_gonio.create_dataset("two_theta", data=float(first_frame.two_theta))
+        tt.attrs["units"] = b"deg"
+
+        det_transforms = detector.create_group("transformations")
+        det_transforms.attrs["NX_class"] = b"NXtransformations"
+        det_z = det_transforms.create_dataset("det_z", data=distance_m)
+        det_z.attrs["transformation_type"] = b"translation"
+        det_z.attrs["vector"] = numpy.array([0.0, 0.0, -1.0], dtype=float)
+        det_z.attrs["units"] = b"m"
+        det_z.attrs["depends_on"] = b"."
+        if is_nxmx:
+            detector.attrs["depends_on"] = b"/entry/instrument/detector/transformations/det_z"
+
+        module = detector.create_group("module")
+        module.attrs["NX_class"] = b"NXdetector_module"
+        module.create_dataset("data_origin", data=numpy.array([0, 0], dtype=int))
+        module.create_dataset(
+            "data_size",
+            data=numpy.array([int(first_frame.size.y), int(first_frame.size.x)], dtype=int),
+        )
+        fast_ds = module.create_dataset("fast_pixel_direction", data=pixel_size_x_m)
+        fast_ds.attrs["transformation_type"] = b"translation"
+        fast_ds.attrs["vector"] = _to_mcstas(geom.detector[0])
+        fast_ds.attrs["units"] = b"m"
+        fast_ds.attrs["depends_on"] = b"/entry/instrument/detector/module/module_offset"
+        slow_ds = module.create_dataset("slow_pixel_direction", data=pixel_size_y_m)
+        slow_ds.attrs["transformation_type"] = b"translation"
+        slow_ds.attrs["vector"] = _to_mcstas(geom.detector[1])
+        slow_ds.attrs["units"] = b"m"
+        slow_ds.attrs["depends_on"] = b"/entry/instrument/detector/module/module_offset"
+        mod_off = module.create_dataset("module_offset", data=0.0)
+        mod_off.attrs["transformation_type"] = b"translation"
+        mod_off.attrs["vector"] = numpy.array([0.0, 0.0, 0.0], dtype=float)
+        mod_off.attrs["units"] = b"m"
+        mod_off.attrs["depends_on"] = b"/entry/instrument/detector/transformations/det_z"
+
+        sample = entry.create_group("sample")
+        sample.attrs["NX_class"] = b"NXsample"
+        axis_group_name = "transformations" if is_nxmx else "goniometer"
+        axis_group = sample.create_group(axis_group_name)
+        if is_nxmx:
+            axis_group.attrs["NX_class"] = b"NXtransformations"
+            sample.attrs["depends_on"] = b"/entry/sample/transformations/omega"
+        omega_ds = axis_group.create_dataset(
+            "omega", data=numpy.asarray(start_angles, dtype=float)
+        )
+        omega_ds.attrs["transformation_type"] = b"rotation"
+        omega_ds.attrs["vector"] = _to_mcstas(geom.goniometer)
+        omega_ds.attrs["units"] = b"deg"
+        omega_ds.attrs["depends_on"] = b"."
+        delta_name = "omega_increment_set" if is_nxmx else "omega_range_average"
+        delta_ds = axis_group.create_dataset(delta_name, data=float(first_frame.delta_angle))
+        delta_ds.attrs["units"] = b"deg"
+
+        data_group = entry.create_group("data")
+        data_group.attrs["NX_class"] = b"NXdata"
+        for section_name, chunk_filename in section_links:
+            data_group[section_name] = h5py.ExternalLink(chunk_filename, "/entry/data/data")
+
+
+def _parse_hdf5_sections(
+    h5file: h5py.File,
+    schema: HDF5Schema,
+    reference: str = "",
+) -> tuple[dict[str, range], NDArray]:
+    """Read `/entry/data` sections into `(data_sections, sorted_series)`."""
+    data_group = h5file["/entry/data"]
+    all_keys = list(data_group.keys())
+    if schema.section_filter is not None:
+        section_keys = [k for k in all_keys if schema.section_filter.match(k)]
+    else:
+        section_keys = all_keys
+
+    data_sections: dict[str, range] = {}
+    all_indices: list[int] = []
+    for section in section_keys:
+        try:
+            ds = h5file[f"/entry/data/{section}"]
+            attrs = ds.attrs
+            if "image_nr_low" in attrs and "image_nr_high" in attrs:
+                low = int(attrs["image_nr_low"])
+                high = int(attrs["image_nr_high"])
+                sec_range = range(low, high + 1)
+            else:
+                n_frames = int(ds.shape[0])
+                start = (all_indices[-1] + 1) if all_indices else 1
+                sec_range = range(start, start + n_frames)
+            data_sections[section] = sec_range
+            all_indices.extend(sec_range)
+        except KeyError:
+            logger.warning("Section %s not found in %s", section, reference)
+
+    return data_sections, numpy.array(sorted(all_indices), dtype=int)
 
 
 class HDF5DataSet(ContainerDataSet):
@@ -270,41 +556,22 @@ class HDF5DataSet(ContainerDataSet):
         )
         self.file = h5py.File(self.directory / self.reference, "r")
 
-        data_group = self.file["/entry/data"]
-        all_keys = list(data_group.keys())
-        if self.schema.section_filter is not None:
-            section_keys = [k for k in all_keys if self.schema.section_filter.match(k)]
-        else:
-            section_keys = all_keys
-
-        frame_count = 0
-        self.data_sections = {}
-        for section in section_keys:
-            try:
-                ds = self.file[f"/entry/data/{section}"]
-                attrs = ds.attrs
-                if "image_nr_low" in attrs and "image_nr_high" in attrs:
-                    low = int(attrs["image_nr_low"])
-                    high = int(attrs["image_nr_high"])
-                    self.data_sections[section] = range(low, high + 1)
-                else:
-                    n_frames = int(ds.shape[0])
-                    self.data_sections[section] = range(
-                        frame_count + 1, frame_count + n_frames + 1
-                    )
-                frame_count += len(self.data_sections[section])
-            except KeyError:
-                logger.warning("Section %s not found in %s", section, self.reference)
+        self.data_sections, self.series = _parse_hdf5_sections(
+            self.file, self.schema, self.reference
+        )
+        self.size = len(self.series)
 
         self._base_header, self.start_angles = _parse_hdf5_header(
             self.file, self.reference, self.schema
         )
-        self.series = numpy.arange(frame_count, dtype=int) + 1
-        self.size = frame_count
 
-        target_index = self._initial_frame if self._initial_frame is not None else 1
+        target_index = (
+            self._initial_frame
+            if self._initial_frame is not None
+            else (int(self.series[0]) if self.size > 0 else 1)
+        )
         self.index = target_index
-        if frame_count > 0:
+        if self.size > 0:
             self.get_frame(target_index)
 
     def close(self) -> None:
@@ -327,7 +594,11 @@ class HDF5DataSet(ContainerDataSet):
 
     def _frame_header(self, index: int) -> dict[str, Any]:
         header = dict(self._base_header)
-        if 0 <= index - 1 < len(self.start_angles):
+        if self.size > 0:
+            pos = int(numpy.searchsorted(self.series, index))
+            if pos < len(self.series) and self.series[pos] == index and pos < len(self.start_angles):
+                header["start_angle"] = float(self.start_angles[pos])
+        elif 0 <= index - 1 < len(self.start_angles):
             header["start_angle"] = float(self.start_angles[index - 1])
         return header
 
@@ -367,10 +638,123 @@ class HDF5DataSet(ContainerDataSet):
         master_path = file_path.parent / master_ref
         with h5py.File(master_path, "r") as h5f:
             header, start_angles = _parse_hdf5_header(h5f, master_ref, schema)
-        target_index = frame if frame is not None else 1
-        if 0 <= target_index - 1 < len(start_angles):
+            _, series = _parse_hdf5_sections(h5f, schema, master_ref)
+        target_index = frame if frame is not None else (int(series[0]) if len(series) > 0 else 1)
+        pos = int(numpy.searchsorted(series, target_index))
+        if pos < len(series) and series[pos] == target_index and pos < len(start_angles):
+            header["start_angle"] = float(start_angles[pos])
+        elif 0 <= target_index - 1 < len(start_angles):
             header["start_angle"] = float(start_angles[target_index - 1])
         frame_obj = build_frame(header, data=None)
         result = asdict(frame_obj)
         result.pop("data", None)
         return result
+
+    @classmethod
+    def save_dataset(
+        cls,
+        path: Union[PathLike, str],
+        data: Union[DataSet, Iterable[ImageFrame]],
+        *,
+        schema: str = "nxmx",
+        frames_per_file: int = 200,
+        compression: Optional[str] = "bitshuffle",
+        overwrite: bool = False,
+    ) -> Path:
+        """
+        Save a DataSet or iterable of ImageFrames as a multi-file HDF5/NXmx container.
+
+        Writes the master file at ``path`` and external chunk files named
+        ``<prefix>_data_XXXXXX.h5`` in the same directory, linked via relative
+        ``h5py.ExternalLink`` entries under ``/entry/data/data_XXXXXX``.
+        """
+        if frames_per_file < 1:
+            raise ValueError(f"frames_per_file must be >= 1, got {frames_per_file}")
+        if compression not in (None, "bitshuffle", "gzip"):
+            raise ValueError(
+                f"Unsupported compression {compression!r}; expected 'bitshuffle', 'gzip', or None"
+            )
+
+        selected_schema = _schema_by_name(schema)
+        master_path = Path(path)
+        prefix = _data_file_prefix(master_path)
+
+        if not overwrite and master_path.exists():
+            raise FileExistsError(f"Output file already exists: {master_path}")
+
+        start_angles: list[float] = []
+        section_links: list[tuple[str, str]] = []
+        first_frame: Optional[ImageFrame] = None
+
+        if isinstance(data, DataSet):
+            series = numpy.asarray(data.series, dtype=int)
+            if series.size == 0:
+                raise ValueError("Cannot save an empty DataSet")
+
+            chunk_plan: list[tuple[str, Path, int, int]] = []
+            section_idx = 1
+            for sweep_start, sweep_end in compress_sweeps(series):
+                cur = sweep_start
+                while cur <= sweep_end:
+                    high = min(cur + frames_per_file - 1, sweep_end)
+                    section_name = f"data_{section_idx:06d}"
+                    chunk_name = f"{prefix}_{section_name}.h5"
+                    chunk_path = master_path.parent / chunk_name
+                    if not overwrite and chunk_path.exists():
+                        raise FileExistsError(f"Output chunk file already exists: {chunk_path}")
+                    chunk_plan.append((section_name, chunk_path, cur, high))
+                    section_idx += 1
+                    cur = high + 1
+
+            master_path.parent.mkdir(parents=True, exist_ok=True)
+            for section_name, chunk_path, low, high in chunk_plan:
+                chunk_frames: list[ImageFrame] = []
+                for frame_idx in range(low, high + 1):
+                    frame = data.get_frame(frame_idx)
+                    if frame is None:
+                        raise ValueError(f"Frame {frame_idx} could not be loaded from DataSet")
+                    if first_frame is None:
+                        first_frame = frame
+                    chunk_frames.append(frame)
+                    start_angles.append(float(frame.start_angle))
+                _write_chunk_file(chunk_path, chunk_frames, low, high, compression)
+                section_links.append((section_name, chunk_path.name))
+        else:
+            master_path.parent.mkdir(parents=True, exist_ok=True)
+            section_idx = 1
+            next_index = 1
+            batch: list[ImageFrame] = []
+            for frame in data:
+                if first_frame is None:
+                    first_frame = frame
+                batch.append(frame)
+                start_angles.append(float(frame.start_angle))
+                if len(batch) >= frames_per_file:
+                    section_name = f"data_{section_idx:06d}"
+                    chunk_name = f"{prefix}_{section_name}.h5"
+                    chunk_path = master_path.parent / chunk_name
+                    if not overwrite and chunk_path.exists():
+                        raise FileExistsError(f"Output chunk file already exists: {chunk_path}")
+                    low = next_index
+                    high = next_index + len(batch) - 1
+                    _write_chunk_file(chunk_path, batch, low, high, compression)
+                    section_links.append((section_name, chunk_name))
+                    next_index = high + 1
+                    section_idx += 1
+                    batch = []
+            if batch:
+                section_name = f"data_{section_idx:06d}"
+                chunk_name = f"{prefix}_{section_name}.h5"
+                chunk_path = master_path.parent / chunk_name
+                if not overwrite and chunk_path.exists():
+                    raise FileExistsError(f"Output chunk file already exists: {chunk_path}")
+                low = next_index
+                high = next_index + len(batch) - 1
+                _write_chunk_file(chunk_path, batch, low, high, compression)
+                section_links.append((section_name, chunk_name))
+
+        if first_frame is None:
+            raise ValueError("Cannot save an empty sequence of frames")
+
+        _write_master_file(master_path, first_frame, start_angles, section_links, selected_schema)
+        return master_path

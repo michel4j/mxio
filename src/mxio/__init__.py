@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os.path
 import sys
+from collections.abc import Iterable
 from os import PathLike
+from pathlib import Path
 from typing import Any, Optional, Union
 
 from mxio.dataset import ContainerDataSet, DataSet, FileSeriesDataSet
@@ -32,6 +34,7 @@ __all__ = [
     "UnknownDataFormat",
     "read_image",
     "read_header",
+    "save_dataset",
     "find_sweep",
     "parse_sweep_name",
     "compress_sweeps",
@@ -70,3 +73,25 @@ def read_header(
                 f"File {real_path} not understood by any available file format plugins!"
             )
     return format_cls.read_header_from_file(real_path, frame=target_frame, tags=tags)
+
+
+def save_dataset(
+    path: Union[PathLike, str],
+    data: Union[DataSet, Iterable[ImageFrame]],
+    *,
+    schema: str = "nxmx",
+    frames_per_file: int = 200,
+    compression: Optional[str] = "bitshuffle",
+    overwrite: bool = False,
+) -> Path:
+    """Save a DataSet or iterable of ImageFrames as a multi-file HDF5/NXmx container."""
+    from mxio.formats.hdf5 import HDF5DataSet
+
+    return HDF5DataSet.save_dataset(
+        path,
+        data,
+        schema=schema,
+        frames_per_file=frames_per_file,
+        compression=compression,
+        overwrite=overwrite,
+    )
