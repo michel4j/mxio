@@ -229,10 +229,11 @@ def _build_sfrm_geometry(
 ) -> Geometry:
     """Build detector Geometry and goniometer axis from SFRM header angles.
 
-    The detector two-theta rotation axis is parallel to the omega axis (1, 0, 0).
+    The detector two-theta rotation axis is parallel to the vertical omega axis
+    (0, 1, 0), so two-theta swings the detector horizontally along the fast axis.
     ANGLES is ordered [two_theta, omega, phi, chi] in degrees; AXIS is 1-based.
     """
-    omega_axis = (1.0, 0.0, 0.0)
+    omega_axis = (0.0, 1.0, 0.0)
     two_theta_axis = omega_axis
     beam = (0.0, 0.0, 1.0)
 
@@ -257,6 +258,28 @@ def _build_sfrm_geometry(
         goniometer=goniometer,
         beam=beam,
     )
+
+
+def _transform_beam_center(
+    center: XYPair,
+    distance_mm: float,
+    pixel_mm: float,
+    geometry: Geometry,
+) -> XYPair:
+    """Project the zero-two-theta beam center onto the tilted detector plane."""
+    fast = numpy.asarray(geometry.detector[0], dtype=float)
+    slow = numpy.asarray(geometry.detector[1], dtype=float)
+    beam = numpy.asarray(geometry.beam, dtype=float)
+    normal = numpy.cross(fast, slow)
+
+    denom = float(numpy.dot(beam, normal))
+    if abs(denom) < 1e-12:
+        return center
+
+    hit = (distance_mm / denom) * beam
+    dx_px = float(numpy.dot(hit, fast)) / pixel_mm
+    dy_px = float(numpy.dot(hit, slow)) / pixel_mm
+    return XYPair(center.x + dx_px, center.y + dy_px)
 
 
 def _read_raw_header(stream: BinaryIO) -> tuple[dict[str, str], int]:
@@ -346,6 +369,8 @@ def _parse_sfrm_header(
     two_theta = _normalize_angle(angles[0]) if angles else 0.0
 
     axis = int(fields.get("AXIS", "2").split()[0])
+    geometry = _build_sfrm_geometry(two_theta, axis, angles)
+    center = _transform_beam_center(center, distance_mm, pixel_mm, geometry)
     if "START" in fields and fields["START"]:
         start_angle = float(fields["START"].split()[0])
     elif 1 <= axis <= len(angles):
@@ -394,7 +419,7 @@ def _parse_sfrm_header(
         "center": center,
         "wavelength": wavelength,
         "two_theta": two_theta,
-        "geometry": _build_sfrm_geometry(two_theta, axis, angles),
+        "geometry": geometry,
         "start_angle": start_angle,
         "delta_angle": delta_angle,
         "exposure": exposure,

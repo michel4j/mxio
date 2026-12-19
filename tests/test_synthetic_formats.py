@@ -556,22 +556,23 @@ class TestSyntheticSFRM(unittest.TestCase):
                 self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
                 self.assertAlmostEqual(frame.pixel_size.y, expected_px, places=6)
                 self.assertAlmostEqual(frame.distance, 56.6, places=6)
-                self.assertAlmostEqual(frame.center.x, 4.5, places=4)
+                rad = numpy.radians(-15.5)
+                expected_cx = 4.5 + (56.6 / expected_px) * numpy.tan(rad)
+                self.assertAlmostEqual(frame.center.x, expected_cx, places=4)
                 self.assertAlmostEqual(frame.center.y, 8.0 - 3.75, places=4)
                 self.assertAlmostEqual(frame.wavelength, 1.541838, places=6)
                 self.assertAlmostEqual(frame.two_theta, -15.5, places=6)
-                rad = numpy.radians(-15.5)
-                numpy.testing.assert_allclose(frame.geometry.detector[0], (1.0, 0.0, 0.0), atol=1e-6)
                 numpy.testing.assert_allclose(
-                    frame.geometry.detector[1],
-                    (0.0, numpy.cos(rad), -numpy.sin(rad)),
+                    frame.geometry.detector[0],
+                    (numpy.cos(rad), 0.0, numpy.sin(rad)),
                     atol=1e-6,
                 )
+                numpy.testing.assert_allclose(frame.geometry.detector[1], (0.0, 1.0, 0.0), atol=1e-6)
                 numpy.testing.assert_allclose(frame.geometry.beam, (0.0, 0.0, 1.0), atol=1e-6)
                 chi_rad = numpy.radians(20.0)
                 numpy.testing.assert_allclose(
                     frame.geometry.goniometer,
-                    (numpy.cos(chi_rad), numpy.sin(chi_rad), 0.0),
+                    (-numpy.sin(chi_rad), numpy.cos(chi_rad), 0.0),
                     atol=1e-6,
                 )
                 self.assertAlmostEqual(frame.start_angle, 10.0, places=6)
@@ -701,7 +702,8 @@ class TestSyntheticSFRM(unittest.TestCase):
                 self.assertAlmostEqual(frame.pixel_size.x, expected_px, places=6)
                 # DISTANC[0]=6.0 + CmToGrid(CCD-PXL-2K)=0.8 -> 68.0 mm
                 self.assertAlmostEqual(frame.distance, 68.0, places=6)
-                self.assertAlmostEqual(frame.center.x, 1.5, places=4)
+                expected_cx = 1.5 + (68.0 / expected_px) * numpy.tan(numpy.radians(-15.5))
+                self.assertAlmostEqual(frame.center.x, expected_cx, places=4)
                 self.assertAlmostEqual(frame.center.y, 2.0 - 1.0, places=4)
                 self.assertAlmostEqual(frame.cutoff_value, 65535.0, places=4)
                 expected = numpy.array([[10, 98765, 30], [123456, 50, 60]], dtype=numpy.int32)
@@ -802,25 +804,28 @@ class TestSyntheticSFRM(unittest.TestCase):
             SFRMDataSet().read_stream(io.BytesIO(mismatch))
 
     def test_sfrm_geometry_axes(self):
-        from mxio.formats.sfrm import _build_sfrm_geometry
+        from mxio.formats.sfrm import _build_sfrm_geometry, _transform_beam_center
 
-        # AXIS 1 (2theta) and AXIS 2 (omega): goniometer parallel to omega / 2theta axis (1, 0, 0)
+        # AXIS 1 (2theta) and AXIS 2 (omega): goniometer parallel to vertical omega / 2theta axis (0, 1, 0)
         for axis in (1, 2):
             geom = _build_sfrm_geometry(22.0, axis, [22.0, 30.0, 10.0, 45.0])
             rad = numpy.radians(22.0)
-            numpy.testing.assert_allclose(geom.goniometer, (1.0, 0.0, 0.0), atol=1e-6)
-            numpy.testing.assert_allclose(geom.detector[0], (1.0, 0.0, 0.0), atol=1e-6)
+            numpy.testing.assert_allclose(geom.goniometer, (0.0, 1.0, 0.0), atol=1e-6)
             numpy.testing.assert_allclose(
-                geom.detector[1], (0.0, numpy.cos(rad), -numpy.sin(rad)), atol=1e-6
+                geom.detector[0], (numpy.cos(rad), 0.0, numpy.sin(rad)), atol=1e-6
             )
+            numpy.testing.assert_allclose(geom.detector[1], (0.0, 1.0, 0.0), atol=1e-6)
+            center = _transform_beam_center(XYPair(500.0, 520.0), 56.6, 0.09, geom)
+            self.assertAlmostEqual(center.x, 500.0 + (56.6 / 0.09) * numpy.tan(rad), places=6)
+            self.assertAlmostEqual(center.y, 520.0, places=6)
 
-        # AXIS 4 (chi): beam axis (0, 0, 1) rotated by omega around (1, 0, 0)
+        # AXIS 4 (chi): beam axis (0, 0, 1) rotated by omega around (0, 1, 0)
         geom_chi = _build_sfrm_geometry(0.0, 4, [0.0, 90.0, 0.0, 0.0])
-        numpy.testing.assert_allclose(geom_chi.goniometer, (0.0, -1.0, 0.0), atol=1e-6)
+        numpy.testing.assert_allclose(geom_chi.goniometer, (1.0, 0.0, 0.0), atol=1e-6)
 
         # AXIS 3 (phi): omega axis rotated by chi around chi_axis (at omega=0)
         geom_phi = _build_sfrm_geometry(-15.5, 3, [344.5, 0.0, 0.0, 90.0])
-        numpy.testing.assert_allclose(geom_phi.goniometer, (0.0, 1.0, 0.0), atol=1e-6)
+        numpy.testing.assert_allclose(geom_phi.goniometer, (-1.0, 0.0, 0.0), atol=1e-6)
 
 
 if __name__ == "__main__":
