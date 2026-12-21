@@ -155,27 +155,27 @@ with mxio.read_image("path/to/run_master.h5", frame=1) as dset:
 ### Consuming a Live Eiger ZeroMQ Stream
 
 ```python
-import json
-import zmq
 from mxio.formats.eiger import EigerStream
 
-context = zmq.Context()
-socket = context.socket(zmq.PULL)
-socket.connect("tcp://eiger-host:9999")
-
-stream = EigerStream()
-
-while True:
-    parts = socket.recv_multipart()
-    htype = json.loads(parts[0]).get("htype", "")
-    if htype.startswith("dheader"):
-        stream.parse_header(parts)
-    elif htype.startswith("dimage"):
-        frame = stream.parse_image(parts)
-        print(f"Frame {stream.index}/{stream.size}: max={frame.maximum}")
-    elif htype.startswith("dseries_end"):
-        break
+# Consume a single Series (stops automatically at dseries_end)
+with EigerStream("tcp://eiger-host:9999", socket_type="PULL", timeout=10.0) as stream:
+    for frame in stream:
+        print(f"{stream.name} Frame {stream.index}/{stream.size}: max={frame.maximum}")
 ```
+
+To consume multiple consecutive Series over one connection:
+
+```python
+from mxio.formats.eiger import EigerStream
+
+with EigerStream("tcp://eiger-host:9999", socket_type="PULL") as stream:
+    for series in stream.iter_series():
+        print(f"Starting {series.name} ({series.size} frames)")
+        for frame in series:
+            print(f"  Frame {stream.index}: max={frame.maximum}")
+```
+
+For custom ZeroMQ socket handling, `EigerStream()` can still be used offline without `pyzmq` by calling `parse_header(parts)` and `parse_image(parts)` directly.
 
 ### Extending mxio with a Custom Format Plugin
 

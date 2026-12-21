@@ -11,7 +11,7 @@ import tifffile
 
 from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header, save_dataset
 from mxio.formats import cbf
-from mxio.formats.eiger import EigerStream
+from mxio.formats.eiger import EigerSeries, EigerStream
 from mxio.formats.hdf5 import HDF5DataSet
 from mxio.formats.mar345 import MAR345DataSet
 from mxio.formats.marccd import MarCCDDataSet
@@ -663,6 +663,284 @@ class TestStandaloneEigerStream(unittest.TestCase):
         self.assertEqual(stream.index, 3)
         self.assertAlmostEqual(frame.start_angle, 0.75)
         numpy.testing.assert_array_equal(frame.data, pixels.view(numpy.int16))
+
+
+class TestHighLevelEigerStream(unittest.TestCase):
+    @staticmethod
+    def _make_header_parts(series: int = 1, nimages: int = 2) -> list[bytes]:
+        preamble = json.dumps({"htype": "dheader-1.0", "series": series}).encode("utf-8")
+        info = json.dumps(
+            {
+                "description": "Eiger 9M",
+                "detector_number": "E-18-01",
+                "two_theta_start": 0.0,
+                "x_pixel_size": 0.000075,
+                "y_pixel_size": 0.000075,
+                "count_time": 0.05,
+                "wavelength": 0.98,
+                "detector_distance": 0.2,
+                "beam_center_x": 4.0,
+                "beam_center_y": 3.0,
+                "sensor_thickness": 0.00045,
+                "x_pixels_in_detector": 8,
+                "y_pixels_in_detector": 6,
+                "bit_depth_readout": 16,
+                "nframes_sum": 1,
+                "omega_start": 0.0,
+                "omega_increment": 0.25,
+                "nimages": nimages,
+                "ntrigger": 1,
+            }
+        ).encode("utf-8")
+        return [preamble, info]
+
+    @staticmethod
+    def _make_image_parts(frame_idx: int, value_offset: int = 0) -> tuple[list[bytes], numpy.ndarray]:
+        import lz4.block
+
+        pixels = (numpy.arange(48, dtype=numpy.uint16) + value_offset).reshape(6, 8)
+        compressed = lz4.block.compress(pixels.tobytes(), store_size=False)
+        info = json.dumps({"htype": "dimage-1.0", "frame": frame_idx}).encode("utf-8")
+        meta = json.dumps({"type": "uint16", "shape": [8, 6], "encoding": "lz4<"}).encode("utf-8")
+        return [info, meta, compressed], pixels
+
+    @staticmethod
+    def _make_series_end_parts(series: int = 1) -> list[bytes]:
+        return [json.dumps({"htype": "dseries_end-1.0", "series": series}).encode("utf-8")]
+
+    def test_legacy_directory_arg_remains_offline(self):
+        stream_str = EigerStream("/tmp/eiger-data")
+        self.assertEqual(stream_str.directory, Path("/tmp/eiger-data"))
+        self.assertFalse(stream_str.is_connected)
+        self.assertIsNone(stream_str.endpoint)
+
+        stream_path = EigerStream(Path("/tmp/eiger-path"))
+        self.assertEqual(stream_path.directory, Path("/tmp/eiger-path"))
+        self.assertFalse(stream_path.is_connected)
+
+        with self.assertRaises(ValueError):
+            EigerStream("/tmp/a", directory="/tmp/b")
+
+        with self.assertRaises(RuntimeError):
+            stream_str.next_frame()
+
+    def test_pull_iteration_and_context_manager(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-pull-iter"
+        push = ctx.socket(zmq.PUSH)
+        push.setsockopt(zmq.LINGER, 0)
+        push.bind(endpoint)
+        try:
+            with EigerStream(endpoint, socket_type="PULL", timeout=1.0, context=ctx) as stream:
+                self.assertTrue(stream.is_connected)
+
+                push.send_multipart(self._make_header_parts(series=3, nimages=2))
+                img0, px0 = self._make_image_parts(0, value_offset=10)
+                img1, px1 = self._make_image_parts(1, value_offset=20)
+                push.send_multipart(img0)
+                push.send_multipart([json.dumps({"htype": "dconfig-1.0"}).encode("utf-8")])
+                push.send_multipart(img1)
+                push.send_multipart(self._make_series_end_parts(series=3))
+
+                frames = list(stream)
+                self.assertEqual(len(frames), 2)
+                self.assertEqual(stream.name, "series-3")
+                self.assertEqual(stream.size, 2)
+                numpy.testing.assert_array_equal(frames[0].data, px0.view(numpy.int16))
+                numpy.testing.assert_array_equal(frames[1].data, px1.view(numpy.int16))
+
+            self.assertFalse(stream.is_connected)
+        finally:
+            push.close(linger=0)
+            ctx.term()
+
+    def test_mid_series_join_skips_frames_until_header(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-mid-join"
+        push = ctx.socket(zmq.PUSH)
+        push.setsockopt(zmq.LINGER, 0)
+        push.bind(endpoint)
+        try:
+            with EigerStream(endpoint, "PULL", timeout=1.0, context=ctx) as stream:
+                orphan_img, _ = self._make_image_parts(9, value_offset=99)
+                push.send_multipart(orphan_img)
+                push.send_multipart(self._make_series_end_parts(series=0))
+                push.send_multipart(self._make_header_parts(series=2, nimages=1))
+                valid_img, valid_px = self._make_image_parts(0, value_offset=5)
+                push.send_multipart(valid_img)
+                push.send_multipart(self._make_series_end_parts(series=2))
+
+                with self.assertLogs("mxio.formats.eiger", level="WARNING"):
+                    frames = list(stream)
+
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(stream.name, "series-2")
+                numpy.testing.assert_array_equal(frames[0].data, valid_px.view(numpy.int16))
+        finally:
+            push.close(linger=0)
+            ctx.term()
+
+    def test_continuous_frames_across_multiple_series(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-continuous"
+        push = ctx.socket(zmq.PUSH)
+        push.setsockopt(zmq.LINGER, 0)
+        push.bind(endpoint)
+        try:
+            with EigerStream(endpoint, socket_type="PULL", timeout=1.0, context=ctx) as stream:
+                push.send_multipart(self._make_header_parts(series=1, nimages=1))
+                img1, _ = self._make_image_parts(0, value_offset=1)
+                push.send_multipart(img1)
+                push.send_multipart(self._make_series_end_parts(series=1))
+
+                push.send_multipart(self._make_header_parts(series=2, nimages=1))
+                img2, _ = self._make_image_parts(0, value_offset=2)
+                push.send_multipart(img2)
+                push.send_multipart(self._make_series_end_parts(series=2))
+
+                collected = []
+                for frame in stream.frames(continuous=True):
+                    collected.append((stream.name, frame))
+                    if len(collected) == 2:
+                        break
+
+                self.assertEqual([name for name, _ in collected], ["series-1", "series-2"])
+        finally:
+            push.close(linger=0)
+            ctx.term()
+
+    def test_iter_series_and_early_break_draining(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-iter-series"
+        push = ctx.socket(zmq.PUSH)
+        push.setsockopt(zmq.LINGER, 0)
+        push.bind(endpoint)
+        try:
+            with EigerStream(endpoint, socket_type="PULL", timeout=1.0, context=ctx) as stream:
+                push.send_multipart(self._make_header_parts(series=10, nimages=2))
+                s10_f0, _ = self._make_image_parts(0, value_offset=100)
+                s10_f1, _ = self._make_image_parts(1, value_offset=101)
+                push.send_multipart(s10_f0)
+                push.send_multipart(s10_f1)
+                push.send_multipart(self._make_series_end_parts(series=10))
+
+                push.send_multipart(self._make_header_parts(series=11, nimages=1))
+                s11_f0, px11 = self._make_image_parts(0, value_offset=200)
+                push.send_multipart(s11_f0)
+                push.send_multipart(self._make_series_end_parts(series=11))
+
+                seen = []
+                for s in stream.iter_series():
+                    self.assertIsInstance(s, EigerSeries)
+                    if s.name == "series-10":
+                        first = next(iter(s))
+                        seen.append((s.name, s.size, [first]))
+                    else:
+                        frames = list(s)
+                        seen.append((s.name, s.size, frames))
+                        break
+
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(seen[0][0], "series-10")
+                self.assertEqual(seen[0][1], 2)
+                self.assertEqual(len(seen[0][2]), 1)
+                self.assertEqual(seen[1][0], "series-11")
+                self.assertEqual(seen[1][1], 1)
+                numpy.testing.assert_array_equal(seen[1][2][0].data, px11.view(numpy.int16))
+        finally:
+            push.close(linger=0)
+            ctx.term()
+
+    def test_sub_socket_and_timeout(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-sub-timeout"
+        pub = ctx.socket(zmq.XPUB)
+        pub.setsockopt(zmq.LINGER, 0)
+        pub.setsockopt(zmq.RCVTIMEO, 1000)
+        pub.bind(endpoint)
+        try:
+            with EigerStream(
+                endpoint,
+                socket_type="SUB",
+                timeout=0.05,
+                context=ctx,
+            ) as stream:
+                sub_event = pub.recv()
+                self.assertEqual(sub_event, b"\x01")
+
+                with self.assertRaises(TimeoutError):
+                    stream.next_frame()
+
+                pub.send_multipart(self._make_header_parts(series=5, nimages=1))
+                img, px = self._make_image_parts(0, value_offset=33)
+                pub.send_multipart(img)
+                pub.send_multipart(self._make_series_end_parts(series=5))
+
+                frame = stream.next_frame()
+                self.assertIsNotNone(frame)
+                numpy.testing.assert_array_equal(frame.data, px.view(numpy.int16))
+                self.assertIsNone(stream.next_frame())
+        finally:
+            pub.close(linger=0)
+            ctx.term()
+
+    def test_pull_bind_mode_and_reconnect(self):
+        import zmq
+
+        ctx = zmq.Context()
+        endpoint = "inproc://eiger-pull-bind"
+        try:
+            stream = EigerStream(
+                endpoint,
+                socket_type=zmq.PULL,
+                timeout=1.0,
+                bind=True,
+                context=ctx,
+            )
+            push = ctx.socket(zmq.PUSH)
+            push.setsockopt(zmq.LINGER, 0)
+            push.connect(endpoint)
+            try:
+                push.send_multipart(self._make_header_parts(series=8, nimages=1))
+                img, px = self._make_image_parts(0, value_offset=7)
+                push.send_multipart(img)
+                push.send_multipart(self._make_series_end_parts(series=8))
+
+                frames = list(stream)
+                self.assertEqual(len(frames), 1)
+                numpy.testing.assert_array_equal(frames[0].data, px.view(numpy.int16))
+            finally:
+                push.close(linger=0)
+                stream.close()
+            self.assertFalse(stream.is_connected)
+        finally:
+            ctx.term()
+
+    def test_invalid_socket_type_and_timeout_and_missing_pyzmq(self):
+        from unittest import mock
+
+        with self.assertRaises(ValueError):
+            EigerStream("inproc://bad-type", socket_type="REQ")
+
+        with self.assertRaises(ValueError):
+            EigerStream("inproc://bad-timeout", timeout=-1.0)
+
+        with mock.patch(
+            "mxio.formats.eiger._import_zmq",
+            side_effect=ImportError("pyzmq is required"),
+        ):
+            with self.assertRaises(ImportError):
+                EigerStream("tcp://eiger-host:9999", socket_type="PULL")
 
 
 class TestSyntheticSFRM(unittest.TestCase):
