@@ -346,7 +346,7 @@ def _parse_sfrm_header(
         )
 
     compres = fields.get("COMPRES", "none").strip()
-    if compres and compres.lower() != "none":
+    if compres and compres.lower() not in ["none", "0"]:
         raise ValueError(f"Unsupported SFRM COMPRES scheme: {compres!r}")
 
     nrows = int(fields["NROWS"].split()[0])
