@@ -1,3 +1,5 @@
+"""SMV (ADSC / Saturn / Brandeis) diffraction Frame reader."""
+
 from __future__ import annotations
 
 import re
@@ -86,10 +88,16 @@ def _parse_smv_header(
 
 
 class SMVDataSet(FileSeriesDataSet):
-    """Reader for SMV (ADSC / Saturn / Brandeis) diffraction images."""
+    """Reader for SMV (ADSC / Saturn / Brandeis) diffraction Frames."""
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream starts with the SMV ``HEADER_BYTES`` prefix.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise ``()``.
+        """
         magic = b"{\nHEADER_BYTES="
         if file.read(len(magic)) == magic:
             return ("SMV Area Detector Image",)
@@ -102,12 +110,27 @@ class SMVDataSet(FileSeriesDataSet):
         filename: str = "",
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Parse normalized header metadata from an SMV binary stream.
+
+        :param stream: Open binary stream for an SMV Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Normalized Frame header metadata dictionary.
+        :raises ValueError: If the ``HEADER_BYTES`` line is invalid.
+        """
         header, _, _, _ = _parse_smv_header(stream, filename=filename)
         return header
 
     def read_stream(
         self, stream: BinaryIO, filename: str = ""
     ) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and pixel intensities from an SMV stream.
+
+        :param stream: Open binary stream for an SMV Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :returns: Two-tuple of ``(header, data)``.
+        :raises ValueError: If the ``HEADER_BYTES`` line is invalid.
+        """
         header, header_size, data_type, endian = _parse_smv_header(stream, filename=filename)
         num_elements = int(header["size"].x) * int(header["size"].y)
         data_size = num_elements * data_type.itemsize

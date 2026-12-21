@@ -1,3 +1,5 @@
+"""Format plugin discovery and file identification registry."""
+
 from __future__ import annotations
 
 import sys
@@ -48,7 +50,11 @@ def _collect_concrete_subclasses(base: type[DataSet]) -> list[type[DataSet]]:
 
 
 def iter_format_classes(base: type[DataSet]) -> list[type[DataSet]]:
-    """Return all concrete DataSet format classes with plugins loaded."""
+    """Return all concrete :class:`DataSet` format classes with plugins loaded.
+
+    :param base: Base :class:`DataSet` class whose subclasses should be collected.
+    :returns: Concrete format subclasses ordered deepest-first.
+    """
     ensure_plugins_loaded()
     return _collect_concrete_subclasses(base)
 
@@ -58,11 +64,15 @@ def identify_format(
     file: BinaryIO,
     extension: str,
 ) -> tuple[Optional[type[DataSet]], tuple[str, ...]]:
-    """
-    Identify the best concrete DataSet format class for ``file`` and ``extension``.
+    """Identify the best concrete :class:`DataSet` format class for ``file`` and ``extension``.
 
     Checks more-specific subclasses before base classes and resets stream position to 0
     between probes.
+
+    :param base: Base :class:`DataSet` class to search under.
+    :param file: Open binary stream positioned at the beginning of the file.
+    :param extension: File extension including leading dot, if any.
+    :returns: Two-tuple of ``(format_cls, tags)``, or ``(None, ())`` if unrecognized.
     """
     for fmt_cls in iter_format_classes(base):
         tags = fmt_cls.identify(file, extension)

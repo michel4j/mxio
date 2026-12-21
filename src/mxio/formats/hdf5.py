@@ -1,8 +1,10 @@
+"""Eiger HDF5 and NXmx multi-Frame Container reader and writer."""
+
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from os import PathLike
 from pathlib import Path
@@ -49,7 +51,7 @@ def _conv_two_theta(v: Any) -> float:
     return float(v)
 
 
-CONVERTERS: dict[str, Any] = {
+CONVERTERS: dict[str, Callable[[Any], Any]] = {
     "detector": _conv_str,
     "serial_number": _conv_str,
     "two_theta": _conv_two_theta,
@@ -126,8 +128,12 @@ NXMX_SCHEMA = HDF5Schema(
 )
 
 
-def hdf5_file_parts(image_path: Union[Path, str]) -> tuple[int, str, Path]:
-    """Split an HDF5 path (or pseudo-path) into ``(index, file_name, directory)``."""
+def hdf5_file_parts(image_path: Union[PathLike, str]) -> tuple[int, str, Path]:
+    """Split an HDF5 path or pseudo-path into ``(index, file_name, directory)``.
+
+    :param image_path: Path to an HDF5/NXmx file or Container pseudo-path.
+    :returns: Three-tuple of ``(frame_index, filename, parent_directory)``.
+    """
     real_path, frame = split_frame_path(image_path)
     return (frame if frame is not None else 1), real_path.name, real_path.parent
 
@@ -521,9 +527,9 @@ def _parse_hdf5_sections(
 
 
 class HDF5DataSet(ContainerDataSet):
-    """Deep reader for both Eiger HDF5 and NXmx multi-frame containers."""
+    """Reader and writer for Eiger HDF5 and NXmx multi-Frame Containers."""
 
-    file: h5py.File
+    file: Optional[h5py.File]
     data_sections: dict[str, range]
     format: str
     schema: HDF5Schema
@@ -532,6 +538,12 @@ class HDF5DataSet(ContainerDataSet):
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream is an HDF5 or NXmx Container.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise ``()``.
+        """
         if file.read(len(HDF5_MAGIC)) != HDF5_MAGIC:
             return ()
 
@@ -548,6 +560,7 @@ class HDF5DataSet(ContainerDataSet):
         return ("HDF5 Area Detector Data",)
 
     def setup(self) -> None:
+        """Open the master HDF5/NXmx file, index data sections, and load the initial Frame."""
         is_nxmx = "NEXUS" in self.tags
         self.schema = _select_schema(self.tags)
         self.format = self.schema.format_name
@@ -576,6 +589,7 @@ class HDF5DataSet(ContainerDataSet):
             self.get_frame(target_index)
 
     def close(self) -> None:
+        """Close the open ``h5py.File`` handle if present."""
         if getattr(self, "file", None) is not None:
             self.file.close()
             self.file = None
@@ -583,6 +597,14 @@ class HDF5DataSet(ContainerDataSet):
     def extract_field(
         self, field: str, array: bool = False, index: Union[slice, int, tuple] = ()
     ) -> Any:
+        """Read a dataset value from the open HDF5 master file.
+
+        :param field: HDF5 dataset path within the master file.
+        :param array: If ``True``, wrap scalar HDF5 datasets in a 1-element NumPy array.
+        :param index: Slice, integer, or tuple index applied to the HDF5 dataset.
+        :returns: Extracted scalar or array value from ``field``.
+        :raises RuntimeError: If the underlying HDF5 file handle is closed.
+        """
         if self.file is None:
             raise RuntimeError("HDF5DataSet file handle is closed")
         return _extract_field(self.file, field, array=array, index=index)
@@ -631,6 +653,13 @@ class HDF5DataSet(ContainerDataSet):
         frame: Optional[int] = None,
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Read normalized header metadata from an HDF5/NXmx Container without loading pixels.
+
+        :param file_path: Path to the master or data file of the Container.
+        :param frame: Optional 1-based Frame index to inspect.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Serialized Frame metadata dictionary excluding pixel data.
+        """
         schema = _select_schema(tags)
         is_nxmx = "NEXUS" in tags
         _, master_ref, _, _ = _resolve_master_info(
@@ -662,12 +691,22 @@ class HDF5DataSet(ContainerDataSet):
         compression: Optional[str] = "bitshuffle",
         overwrite: bool = False,
     ) -> Path:
-        """
-        Save a DataSet or iterable of ImageFrames as a multi-file HDF5/NXmx container.
+        """Save a :class:`DataSet` or iterable of :class:`ImageFrame` objects as an HDF5/NXmx Container.
 
         Writes the master file at ``path`` and external chunk files named
         ``<prefix>_data_XXXXXX.h5`` in the same directory, linked via relative
         ``h5py.ExternalLink`` entries under ``/entry/data/data_XXXXXX``.
+
+        :param path: Destination path for the master HDF5/NXmx file.
+        :param data: Source :class:`DataSet` or iterable of :class:`ImageFrame` instances.
+        :param schema: Target Container schema name (``"nxmx"`` or ``"hdf5"``).
+        :param frames_per_file: Maximum number of Frames per external chunk file.
+        :param compression: Pixel compression filter (``"bitshuffle"``, ``"gzip"``, or ``None``).
+        :param overwrite: If ``True``, overwrite existing master and chunk files.
+        :returns: Path to the written master file.
+        :raises ValueError: If ``frames_per_file < 1``, ``schema`` or ``compression`` is
+            unsupported, ``data`` is empty, or any Frame lacks pixel data.
+        :raises FileExistsError: If ``overwrite`` is ``False`` and an output file already exists.
         """
         if frames_per_file < 1:
             raise ValueError(f"frames_per_file must be >= 1, got {frames_per_file}")

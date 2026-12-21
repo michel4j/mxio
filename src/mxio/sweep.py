@@ -1,11 +1,15 @@
+"""File Series path parsing and Sweep index compression utilities."""
+
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, Optional, Sequence, Union
+from typing import Any, Optional, Union
 
 import numpy
+from numpy.typing import ArrayLike
 
 __all__ = [
     "split_frame_path",
@@ -19,11 +23,14 @@ def split_frame_path(
     filename: Union[PathLike, str],
     frame: Optional[int] = None,
 ) -> tuple[Path, Optional[int]]:
-    """
-    Normalize a file path + optional frame index at the outer entry seam.
+    """Normalize a file path and optional Frame index at the outer entry seam.
 
-    Supports both the primary interface ``(path, frame=N)`` and backwards-compatible
-    container pseudo-paths like ``/path/to/master.h5/000001``.
+    Supports both the primary ``(path, frame=N)`` interface and backwards-compatible
+    Container pseudo-paths such as ``/path/to/master.h5/000001``.
+
+    :param filename: Path to a Frame file or Container pseudo-path.
+    :param frame: Optional explicit Frame index overriding any pseudo-path suffix.
+    :returns: Two-tuple of ``(resolved_path, frame_index)``.
     """
     path = Path(filename)
     if re.match(r"^\d+$", path.name) and not path.exists():
@@ -33,7 +40,13 @@ def split_frame_path(
 
 
 def parse_sweep_name(file_name: str, name: str = r".+?") -> dict[str, Any]:
-    """Parse a single filename into sweep metadata without touching the filesystem."""
+    """Parse a single filename into File Series metadata without touching the filesystem.
+
+    :param file_name: Base filename of a single Frame file.
+    :param name: Optional regex pattern matching the root DataSet name.
+    :returns: Dictionary containing ``"name"``, ``"index"``, ``"template"``, ``"glob"``,
+        ``"pattern"``, and ``"width"``.
+    """
     pattern = re.compile(
         rf"^(?P<name>{name})"
         r"(?P<separator>[._-]?)"
@@ -91,13 +104,13 @@ def find_sweep(
     name: str = r".+?",
     filenames: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
-    """
-    Find the disk representation of a File Series from a single frame path.
+    """Find the disk representation of a File Series from a single Frame path.
 
-    :param path: full path to one image
-    :param name: optional raw regex string representing the root name of the dataset
-    :param filenames: optional list of sibling filenames (avoids filesystem access in tests)
-    :return: dictionary containing "name", "index", "template", "glob", and compiled "pattern"
+    :param path: Full path to one Frame file.
+    :param name: Optional raw regex string representing the root name of the DataSet.
+    :param filenames: Optional sibling filenames to inspect instead of scanning disk.
+    :returns: Dictionary containing ``"name"``, ``"index"``, ``"template"``, ``"glob"``,
+        and compiled ``"pattern"``.
     """
     file_path = Path(path)
     parsed = parse_sweep_name(file_path.name, name=name)
@@ -124,11 +137,13 @@ def find_sweep(
     return parsed
 
 
-def compress_sweeps(series: Sequence[int]) -> list[tuple[int, int]]:
-    """
-    Compress an ordered sequence of integer frame indices into contiguous (start, end) sweeps.
+def compress_sweeps(series: ArrayLike) -> list[tuple[int, int]]:
+    """Compress an ordered sequence of integer Frame indices into contiguous Sweeps.
 
-    Example: ``[1, 2, 3, 4, 6, 7, 8, 11] -> [(1, 4), (6, 8), (11, 11)]``.
+    Example: ``[1, 2, 3, 4, 6, 7, 8, 11]`` becomes ``[(1, 4), (6, 8), (11, 11)]``.
+
+    :param series: Ordered integer Frame indices.
+    :returns: List of inclusive ``(start, end)`` Sweep index pairs.
     """
     arr = numpy.asarray(series, dtype=int)
     if arr.size == 0:

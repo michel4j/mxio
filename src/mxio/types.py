@@ -1,5 +1,8 @@
+"""Core data types, geometry models, and Frame construction helpers."""
+
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, TypedDict, Union
@@ -36,12 +39,16 @@ class UnknownDataFormat(Exception):
 
 @dataclass
 class XYPair:
+    """Two-dimensional ``(x, y)`` coordinate or dimension pair."""
+
     x: Union[int, float]
     y: Union[int, float]
 
 
 @dataclass
 class Geometry:
+    """Experimental detector, goniometer, incident beam, and polarization vectors."""
+
     detector: tuple[tuple[float, float, float], tuple[float, float, float]] = (
         (1.0, 0.0, 0.0),
         (0.0, 1.0, 0.0),
@@ -52,6 +59,8 @@ class Geometry:
 
 
 class HeaderAttrs(TypedDict, total=False):
+    """Typed dictionary describing normalized Frame header attributes."""
+
     detector: str
     serial_number: str
     format: str
@@ -77,6 +86,8 @@ class HeaderAttrs(TypedDict, total=False):
 
 @dataclass
 class ImageFrame:
+    """Single diffraction Frame combining header metadata, geometry, and pixel array."""
+
     detector: str
     format: str
     filename: str
@@ -98,12 +109,14 @@ class ImageFrame:
     sigma: Optional[float] = field(repr=False, default=1.0)
     overloads: Optional[int] = field(repr=False, default=0)
     sensor_thickness: Optional[float] = field(repr=False, default=0.0)
-    data: Union[NDArray, None] = field(repr=False, default=None)
+    data: Optional[NDArray] = field(repr=False, default=None)
 
 
 class DataSetAttrs(TypedDict):
+    """Typed dictionary of metadata attributes used to initialize a :class:`DataSet`."""
+
     name: str
-    directory: Union[Path, None]
+    directory: Optional[Path]
     template: str
     index: int
     series: ArrayLike
@@ -111,7 +124,11 @@ class DataSetAttrs(TypedDict):
 
 
 def default_geometry(two_theta: float) -> Geometry:
-    """Build default detector geometry for a given two-theta angle in degrees."""
+    """Build default detector geometry for a given two-theta angle.
+
+    :param two_theta: Detector two-theta angle in degrees.
+    :returns: :class:`Geometry` with detector slow axis tilted by ``two_theta``.
+    """
     two_theta_radians = float(numpy.radians(two_theta))
     return Geometry(
         detector=(
@@ -124,7 +141,13 @@ def default_geometry(two_theta: float) -> Geometry:
 
 
 def compute_frame_stats(data: NDArray, cutoff_value: float) -> dict[str, Any]:
-    """Compute quadrant intensity statistics and full-frame overload count."""
+    """Compute quadrant intensity statistics and full-Frame overload count.
+
+    :param data: Two-dimensional pixel intensity array.
+    :param cutoff_value: Intensity threshold at or above which pixels count as overloads.
+    :returns: Mapping containing ``"maximum"``, ``"average"``, ``"minimum"``, ``"sigma"``,
+        and ``"overloads"``.
+    """
     h, w = data.shape[0] // 2, data.shape[1] // 2
     quadrant_data = data[:h, :w] if (h > 0 and w > 0) else data
     mask = quadrant_data >= 0
@@ -146,8 +169,13 @@ def compute_frame_stats(data: NDArray, cutoff_value: float) -> dict[str, Any]:
     }
 
 
-def build_frame(header: dict[str, Any], data: Optional[NDArray] = None) -> ImageFrame:
-    """Construct an ImageFrame, filling default geometry and missing pixel statistics."""
+def build_frame(header: Mapping[str, Any], data: Optional[NDArray] = None) -> ImageFrame:
+    """Construct an :class:`ImageFrame`, filling default geometry and missing pixel statistics.
+
+    :param header: Mapping of normalized Frame header fields.
+    :param data: Optional 2D pixel intensity array for the Frame.
+    :returns: Populated :class:`ImageFrame` instance.
+    """
     attrs = dict(header)
     if "geometry" not in attrs:
         attrs["geometry"] = default_geometry(attrs["two_theta"])

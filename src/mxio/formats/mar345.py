@@ -1,3 +1,5 @@
+"""MAR345 image-plate diffraction Frame reader."""
+
 from __future__ import annotations
 
 from os import PathLike
@@ -72,10 +74,16 @@ def _detect_mar345_endian(stream: BinaryIO, tags: tuple[str, ...] = ()) -> str:
 
 
 class MAR345DataSet(FileSeriesDataSet):
-    """Reader for MAR345 image-plate diffraction files."""
+    """Reader for MAR345 image-plate diffraction Frames."""
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream starts with the MAR345 magic bytes.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of format and endianness tags if recognized, otherwise ``()``.
+        """
         magic = file.read(2)
         if magic == b"\x04\xd2":
             return "MAR345 Area Detector Image", "Big-Endian"
@@ -90,6 +98,13 @@ class MAR345DataSet(FileSeriesDataSet):
         filename: str = "",
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Parse normalized header metadata from a MAR345 binary stream.
+
+        :param stream: Open binary stream for a MAR345 Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Normalized Frame header metadata dictionary.
+        """
         stream.seek(0)
         endian = _detect_mar345_endian(stream, tags=tags)
         info = unpack_specs(stream, HEADER_SPECS, endian)
@@ -141,6 +156,11 @@ class MAR345DataSet(FileSeriesDataSet):
         }
 
     def read_file(self, filename: Union[PathLike, str]) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and pixel intensities from a MAR345 file.
+
+        :param filename: Path to the MAR345 Frame file.
+        :returns: Two-tuple of ``(header, data)``.
+        """
         from pycbf.img import Img
 
         file_path = Path(filename)

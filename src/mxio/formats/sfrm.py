@@ -1,7 +1,9 @@
+"""Bruker/Siemens SFRM (Format 86 and Format 100) diffraction Frame reader."""
+
 from __future__ import annotations
 
 import re
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Optional
 
 import numpy
 from numpy.typing import NDArray
@@ -52,8 +54,8 @@ def _parse_dettype(raw_dettype: str) -> tuple[str, float, float]:
     tokens = raw_dettype.split()
     detector = tokens[0] if tokens else "MULTIWIRE"
 
-    pix512percm: float | None = None
-    cm_to_grid: float | None = None
+    pix512percm: Optional[float] = None
+    cm_to_grid: Optional[float] = None
 
     # Check Version 8 named sub-mnemonics (PIXPERCM:<val>, CMTOGRID:<val>)
     for tok in tokens[1:]:
@@ -170,18 +172,18 @@ def _apply_format100_tables(
         raise ValueError(f"Expected 3 NOVERFL values in Format 100, got: {noverfl!r}")
     n_under, n_over16, n_over32 = noverfl[0], noverfl[1], noverfl[2]
 
-    under_vals: NDArray | None = None
+    under_vals: Optional[NDArray] = None
     if n_under > 0:
         if len(npixelb) < 2 or npixelb[1] not in _UNDERFLOW_DTYPES:
             underflow_bpp = npixelb[1] if len(npixelb) >= 2 else 0
             raise ValueError(f"Unsupported SFRM underflow width NPIXELB[1]: {underflow_bpp}")
         under_vals = _read_table(stream, n_under, _UNDERFLOW_DTYPES[npixelb[1]])
 
-    over16_vals: NDArray | None = None
+    over16_vals: Optional[NDArray] = None
     if n_over16 > 0:
         over16_vals = _read_table(stream, n_over16, numpy.dtype("<u2"))
 
-    over32_vals: NDArray | None = None
+    over32_vals: Optional[NDArray] = None
     if n_over32 > 0:
         over32_vals = _read_table(stream, n_over32, numpy.dtype("<u4"))
 
@@ -439,6 +441,12 @@ class SFRMDataSet(FileSeriesDataSet):
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream starts with an SFRM ``FORMAT`` record.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise ``()``.
+        """
         head = file.read(80)
         match = _FORMAT_MAGIC_RE.match(head)
         if match:
@@ -453,12 +461,29 @@ class SFRMDataSet(FileSeriesDataSet):
         filename: str = "",
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Parse normalized header metadata from an SFRM binary stream.
+
+        :param stream: Open binary stream for an SFRM Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Normalized Frame header metadata dictionary.
+        :raises ValueError: If the header is truncated or uses an unsupported format,
+            byte order, or compression scheme.
+        """
         header, _, _, _ = _parse_sfrm_header(stream, filename=filename)
         return header
 
     def read_stream(
         self, stream: BinaryIO, filename: str = ""
     ) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and decoded int32 pixel array from an SFRM stream.
+
+        :param stream: Open binary stream for an SFRM Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :returns: Two-tuple of ``(header, data)``.
+        :raises ValueError: If the header, pixel buffer, or overflow/underflow tables are
+            truncated, inconsistent, or unsupported.
+        """
         header, fields, header_size, fmt_num = _parse_sfrm_header(stream, filename=filename)
         npixelb = [int(v) for v in fields["NPIXELB"].split()]
         bpp = npixelb[0]

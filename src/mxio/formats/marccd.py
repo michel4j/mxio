@@ -1,3 +1,5 @@
+"""MarCCD / Rayonix TIFF diffraction Frame reader."""
+
 from __future__ import annotations
 
 import math
@@ -22,10 +24,16 @@ SOURCE_FORMAT = "10i16x10i32x"  # 128 bytes
 
 
 class MarCCDDataSet(FileSeriesDataSet):
-    """Reader for MarCCD / Rayonix TIFF diffraction images."""
+    """Reader for MarCCD / Rayonix TIFF diffraction Frames."""
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream contains the MarCCD ``MMX`` header signature.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise ``()``.
+        """
         magic = b"MMX\0\0\0\0\0\0\0\0\0\0\0\0\0"
         file.seek(0x404)
         if file.read(len(magic)) == magic:
@@ -39,6 +47,13 @@ class MarCCDDataSet(FileSeriesDataSet):
         filename: str = "",
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Parse normalized header metadata from a MarCCD binary stream.
+
+        :param stream: Open binary stream for a MarCCD Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Normalized Frame header metadata dictionary.
+        """
         stream.seek(1024)
         header_fields = struct.unpack(HEADER_FORMAT, stream.read(256))
         statistics_fields = struct.unpack(STATISTICS_FORMAT, stream.read(128 + 256))
@@ -77,6 +92,12 @@ class MarCCDDataSet(FileSeriesDataSet):
     def read_stream(
         self, stream: BinaryIO, filename: str = ""
     ) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and TIFF pixel intensities from a stream.
+
+        :param stream: Open binary stream for a MarCCD Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :returns: Two-tuple of ``(header, data)``.
+        """
         header = self.parse_header_stream(stream, filename=filename, tags=self.tags)
         stream.seek(0)
         data = tiff.imread(stream)

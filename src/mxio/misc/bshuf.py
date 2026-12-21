@@ -1,9 +1,13 @@
+"""ctypes wrapper around ``hdf5plugin``'s Bitshuffle-LZ4 shared library."""
+
+from __future__ import annotations
 
 import os
+from ctypes import byref, c_int64, c_size_t, c_void_p, cdll, create_string_buffer
+
 import hdf5plugin
 import numpy
-
-from ctypes import cdll, c_size_t, c_int64, create_string_buffer, byref, c_void_p
+from numpy.typing import NDArray
 
 # Load BitShuffle library
 #  * Worker routines return an int64_t which is the number of bytes processed
@@ -48,12 +52,15 @@ bshuf_compress_lz4.argtypes = [c_void_p, c_void_p, c_size_t, c_size_t, c_size_t]
 bshuf_compress_lz4.restype = c_int64
 
 
-def compress_lz4(arr: numpy.ndarray):
-    """
-    Compress Numpy array using bitshuffle and lz4 and return bytes
+def compress_lz4(arr: NDArray) -> bytes:
+    """Compress a NumPy array using Bitshuffle and LZ4.
 
-    :param arr: Numpy.ndarray
-    :return: string of bytes
+    :param arr: Input array to compress.
+    :returns: Compressed byte buffer.
+    :raises MemoryError: If Bitshuffle fails to allocate memory.
+    :raises ValueError: If the input or block size is not a multiple of 8.
+    :raises RuntimeError: If required SIMD instructions are missing or an internal
+        compression error occurs.
     """
 
     output = create_string_buffer(arr.size * arr.dtype.itemsize)
@@ -106,16 +113,23 @@ bshuf_decompress_lz4.argtypes = [c_void_p, c_void_p, c_size_t, c_size_t, c_size_
 bshuf_decompress_lz4.restype = c_int64
 
 
-def decompress_lz4(data: bytes, shape: tuple, dtype: numpy.dtype, block_size=0):
-    """
-    Decompress and unshuffle bytestring using bitshuffle and lz4 and return
-    a numpy ndarray
+def decompress_lz4(
+    data: bytes,
+    shape: tuple[int, ...],
+    dtype: numpy.dtype,
+    block_size: int = 0,
+) -> NDArray:
+    """Decompress and unshuffle a Bitshuffle-LZ4 byte buffer into an array.
 
-    :param data: bytes
-    :param shape: tuple representing the data shape of the original array
-    :param dtype: numpy.dtype of original array used for compression
-    :param block_size: block_size. Defaults to 0 for automatic determination.
-    :return: numpy.ndarray
+    :param data: Compressed byte buffer.
+    :param shape: Shape of the original uncompressed array.
+    :param dtype: Element data type of the original array.
+    :param block_size: Number of elements per Bitshuffle block; ``0`` selects automatically.
+    :returns: Decompressed array with shape ``shape`` and data type ``dtype``.
+    :raises MemoryError: If Bitshuffle fails to allocate memory.
+    :raises ValueError: If sizes are not multiples of 8 or decompression byte count mismatches.
+    :raises RuntimeError: If required SIMD instructions are missing or an internal
+        decompression error occurs.
     """
 
     output = numpy.empty(shape=shape, dtype=dtype)

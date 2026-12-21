@@ -1,3 +1,5 @@
+"""X-ray area detector diffraction I/O library."""
+
 from __future__ import annotations
 
 import os.path
@@ -55,7 +57,13 @@ def read_image(
     path: Union[PathLike, str],
     frame: Optional[int] = None,
 ) -> DataSet:
-    """Identify the file format and return an opened DataSet at ``frame``."""
+    """Identify the file format and return an opened :class:`DataSet`.
+
+    :param path: Path to a diffraction file or container pseudo-path.
+    :param frame: Optional 1-based Frame index to load initially.
+    :returns: Opened concrete :class:`DataSet` instance positioned at ``frame``.
+    :raises UnknownDataFormat: If no registered format plugin recognizes ``path``.
+    """
     return DataSet.new_from_file(path, frame=frame)
 
 
@@ -63,7 +71,13 @@ def read_header(
     path: Union[PathLike, str],
     frame: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Identify the file format and return header metadata without reading pixel data."""
+    """Identify the file format and return header metadata without reading pixel data.
+
+    :param path: Path to a diffraction file or container pseudo-path.
+    :param frame: Optional 1-based Frame index to inspect.
+    :returns: Serialized Frame metadata dictionary excluding pixel data.
+    :raises UnknownDataFormat: If no registered format plugin recognizes ``path``.
+    """
     real_path, target_frame = split_frame_path(path, frame)
     with open(real_path, "rb") as file:
         _, extension = os.path.splitext(real_path)
@@ -84,7 +98,19 @@ def save_dataset(
     compression: Optional[str] = "bitshuffle",
     overwrite: bool = False,
 ) -> Path:
-    """Save a DataSet or iterable of ImageFrames as a multi-file HDF5/NXmx container."""
+    """Save a :class:`DataSet` or iterable of :class:`ImageFrame` objects as an HDF5/NXmx Container.
+
+    :param path: Destination path for the master HDF5/NXmx file.
+    :param data: Source :class:`DataSet` or iterable of :class:`ImageFrame` instances.
+    :param schema: Target Container schema name (``"nxmx"`` or ``"hdf5"``).
+    :param frames_per_file: Maximum number of Frames per external data chunk file.
+    :param compression: Pixel compression filter (``"bitshuffle"``, ``"gzip"``, or ``None``).
+    :param overwrite: If ``True``, overwrite existing master and chunk files.
+    :returns: Path to the written master file.
+    :raises ValueError: If ``frames_per_file < 1``, ``schema`` or ``compression`` is
+        unsupported, ``data`` is empty, or any Frame lacks pixel data.
+    :raises FileExistsError: If ``overwrite`` is ``False`` and an output file already exists.
+    """
     from mxio.formats.hdf5 import HDF5DataSet
 
     return HDF5DataSet.save_dataset(

@@ -1,3 +1,5 @@
+"""Rigaku R-AXIS diffraction Frame reader."""
+
 from __future__ import annotations
 
 import struct
@@ -118,10 +120,16 @@ def _parse_raxis_header(
 
 
 class RAXISDataSet(FileSeriesDataSet):
-    """Reader for Rigaku R-AXIS diffraction images."""
+    """Reader for Rigaku R-AXIS diffraction Frames."""
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream starts with the ``RAXIS`` magic prefix.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with ``file``.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise ``()``.
+        """
         magic = b"RAXIS"
         if file.read(len(magic)) == magic:
             return ("RAXIS Area Detector Image",)
@@ -134,12 +142,25 @@ class RAXISDataSet(FileSeriesDataSet):
         filename: str = "",
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Parse normalized header metadata from an R-AXIS binary stream.
+
+        :param stream: Open binary stream for an R-AXIS Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Normalized Frame header metadata dictionary.
+        """
         header, _, _ = _parse_raxis_header(stream, filename=filename)
         return header
 
     def read_stream(
         self, stream: BinaryIO, filename: str = ""
     ) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and pixel intensities from an R-AXIS stream.
+
+        :param stream: Open binary stream for an R-AXIS Frame.
+        :param filename: Optional filename recorded in the returned header metadata.
+        :returns: Two-tuple of ``(header, data)``.
+        """
         header, data_type, endian = _parse_raxis_header(stream, filename=filename)
         num_elements = int(header["size"].x) * int(header["size"].y)
         data_size = num_elements * data_type.itemsize

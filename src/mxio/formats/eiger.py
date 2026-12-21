@@ -1,11 +1,14 @@
+"""Live Eiger ZeroMQ multipart Stream parser."""
+
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from os import PathLike
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import numpy
 from numpy.typing import NDArray
@@ -38,7 +41,7 @@ HEADER_FIELDS: dict[str, Any] = {
     "count_cutoff": ("bit_depth_readout", "nframes_sum"),
 }
 
-CONVERTERS: dict[str, Any] = {
+CONVERTERS: dict[str, Callable[[Any], Any]] = {
     "pixel_size": lambda v: float(v) * 1000.0,
     "exposure": float,
     "wavelength": float,
@@ -63,7 +66,11 @@ class EigerStream:
     geometry: Optional[Geometry]
     frame: Optional[ImageFrame]
 
-    def __init__(self, directory: Optional[Path] = None) -> None:
+    def __init__(self, directory: Optional[Union[PathLike, str]] = None) -> None:
+        """Initialize an empty :class:`EigerStream`.
+
+        :param directory: Optional base directory used to derive the stream identifier.
+        """
         self.name = ""
         self.directory = Path() if directory is None else Path(directory)
         self.size = 0
@@ -75,8 +82,15 @@ class EigerStream:
         self.frame = None
 
     def set_frame(
-        self, header: dict[str, Any], data: Optional[NDArray], index: int = 1
+        self, header: Mapping[str, Any], data: Optional[NDArray], index: int = 1
     ) -> ImageFrame:
+        """Build and store the current :class:`ImageFrame` and Frame index.
+
+        :param header: Normalized Frame header mapping.
+        :param data: Two-dimensional pixel intensity array, or ``None`` if decoding failed.
+        :param index: 1-based Frame index within the Stream.
+        :returns: Constructed :class:`ImageFrame`.
+        """
         frame = build_frame(header, data)
         self.geometry = frame.geometry
         self.frame = frame
@@ -84,7 +98,11 @@ class EigerStream:
         return frame
 
     def parse_header(self, message: Sequence[bytes]) -> dict[str, Any]:
-        """Parse multipart ``dheader-1.0`` message and initialize stream metadata."""
+        """Parse a multipart ``dheader-1.0`` message and initialize Stream metadata.
+
+        :param message: Multipart ZeroMQ message frames containing JSON preamble and header.
+        :returns: Normalized global header metadata dictionary for the Stream.
+        """
         preamble = json.loads(message[0])
         info = json.loads(message[1])
 
@@ -120,7 +138,12 @@ class EigerStream:
         return metadata
 
     def parse_image(self, message: Sequence[bytes]) -> ImageFrame:
-        """Parse multipart ``dimage-1.0`` message and update ``self.frame``."""
+        """Parse a multipart ``dimage-1.0`` message and update ``self.frame``.
+
+        :param message: Multipart ZeroMQ message frames containing Frame info, pixel
+            metadata, and compressed pixel bytes.
+        :returns: Constructed :class:`ImageFrame` for the received message.
+        """
         info = json.loads(message[0])
         metadata = json.loads(message[1])
         img_data = message[2]
