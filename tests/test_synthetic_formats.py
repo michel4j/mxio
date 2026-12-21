@@ -366,6 +366,41 @@ class TestSyntheticCBF(unittest.TestCase):
             self.assertNotIn("data", hdr_only)
             self.assertAlmostEqual(hdr_only["wavelength"], 0.9795, places=4)
 
+    def test_cbf_roundtrip_dtypes_big_endian_and_errors(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for dtype in (numpy.int32, numpy.uint32, numpy.int16, numpy.uint16, numpy.dtype(">i4")):
+                pixels = numpy.arange(12 * 16, dtype=dtype).reshape(12, 16)
+                frame = ImageFrame(
+                    detector="PILATUS 6M",
+                    serial_number="60-0100",
+                    format="CBF",
+                    filename="synth_0001.cbf",
+                    pixel_size=XYPair(0.172, 0.172),
+                    center=XYPair(8.0, 6.0),
+                    size=XYPair(16, 12),
+                    distance=250.0,
+                    two_theta=0.0,
+                    exposure=0.5,
+                    wavelength=0.9795,
+                    start_angle=12.5,
+                    delta_angle=0.25,
+                    cutoff_value=1048500,
+                    sensor_thickness=0.32,
+                    geometry=Geometry(),
+                    data=pixels,
+                )
+                out_path = Path(tmpdir) / f"synth_{numpy.dtype(dtype).str.lstrip('><=|')}_0001.cbf"
+                cbf.CBFDataSet.save_frame(out_path, frame)
+
+                with DataSet.new_from_file(out_path) as dset:
+                    self.assertTrue(dset.frame.data.flags.writeable)
+                    numpy.testing.assert_array_equal(dset.frame.data, pixels)
+
+            bad_path = Path(tmpdir) / "corrupt_0001.cbf"
+            bad_path.write_bytes(b"###CBF: VERSION 1.5\nnot valid cbf\n")
+            with self.assertRaises(cbf.CBFError):
+                cbf.CBFDataSet().read_file(bad_path)
+
 
 class TestSyntheticHDF5AndNXmx(unittest.TestCase):
     def test_eiger_hdf5_and_nxmx_unified(self):

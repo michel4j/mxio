@@ -1,15 +1,13 @@
+"""CBF and mini-CBF X-ray diffraction frame reader and writer backed by ``pycbf``."""
+
 from __future__ import annotations
 
-import ctypes as ct
-import ctypes.util
-import os
 import re
-import sys
 from contextlib import contextmanager
 from dataclasses import asdict
 from os import PathLike
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Optional, Union
+from typing import Any, BinaryIO, Callable, Iterator, Optional, TypeVar, Union
 
 import numpy
 from numpy.typing import NDArray
@@ -28,76 +26,14 @@ __all__ = [
     "compute_two_theta",
 ]
 
-
-class ErrorType:
-    FORMAT = 0x00000001
-    ALLOC = 0x00000002
-    ARGUMENT = 0x00000004
-    ASCII = 0x00000008
-    BINARY = 0x00000010
-    BIT_COUNT = 0x00000020
-    END_OF_DATA = 0x00000040
-    FILE_CLOSE = 0x00000080
-    FILE_OPEN = 0x00000100
-    FILE_READ = 0x00000200
-    FILE_SEEK = 0x00000400
-    FILE_TELL = 0x00000800
-    FILE_WRITE = 0x00001000
-    IDENTICAL = 0x00002000
-    NOT_FOUND = 0x00004000
-    OVERFLOW = 0x00008000
-    UNDEFINED = 0x00010000
-    NOT_IMPLEMENTED = 0x00020000
-    NO_COMPRESSION = 0x00040000
-
-
-class Flags:
-    PLAIN_HEADERS = 0x0001
-    MIME_HEADERS = 0x0002
-    MSG_NO_DIGEST = 0x0004
-    MSG_DIGEST = 0x0008
-    MSG_DIGEST_NOW = 0x0010
-    MSG_DIGEST_WARN = 0x0020
-    PAD_1K = 0x0020
-    PAD_2K = 0x0040
-    BYTE_OFFSET = 0x0070
-    PAD_4K = 0x0080
-
-
-ERROR_MESSAGES: dict[int, str] = {
-    ErrorType.FORMAT: "Invalid File Format",
-    ErrorType.ALLOC: "Memory Allocation Error",
-    ErrorType.ARGUMENT: "Invalid function arguments",
-    ErrorType.ASCII: "Value is ASCII (not binary)",
-    ErrorType.BINARY: "Value is binary (not ASCII)",
-    ErrorType.BIT_COUNT: "Expected number of bits does not match actual number written",
-    ErrorType.END_OF_DATA: "End of data was reached before end of array",
-    ErrorType.FILE_CLOSE: "File close error",
-    ErrorType.FILE_OPEN: "File open error",
-    ErrorType.FILE_READ: "File read error",
-    ErrorType.FILE_SEEK: "File seek error",
-    ErrorType.FILE_TELL: "File tell error",
-    ErrorType.FILE_WRITE: "File write error",
-    ErrorType.IDENTICAL: "Data block with identical name already exists",
-    ErrorType.NOT_FOUND: "Data block/category/column/row does not exist",
-    ErrorType.OVERFLOW: "Value overflow error. The value has been truncated",
-    ErrorType.UNDEFINED: "Requested number is undefined",
-    ErrorType.NOT_IMPLEMENTED: "Requested functionality is not implemented",
-    ErrorType.NO_COMPRESSION: "No compression",
-}
+_T = TypeVar("_T")
 
 DATA_TYPES: dict[str, numpy.dtype] = {
     "unsigned 16-bit integer": numpy.dtype("u2"),
     "unsigned 32-bit integer": numpy.dtype("u4"),
     "signed 16-bit integer": numpy.dtype("i2"),
     "signed 32-bit integer": numpy.dtype("i4"),
-    "unsigned 64-bit integer": numpy.dtype("i8"),
-}
-
-BYTE_ORDERING: dict[str, str] = {
-    ">": "big",
-    "<": "little",
-    "=": sys.byteorder,
+    "unsigned 64-bit integer": numpy.dtype("u8"),
 }
 
 MIME_TOKENS: dict[str, type] = {
@@ -150,24 +86,26 @@ HEADER_SPECS: dict[str, dict[str, list[str]]] = {
 
 
 class CBFError(RuntimeError):
-    """Raised when a cbflib C call returns an error status."""
+    """Raised when a pycbf/CBFlib operation fails."""
 
 
-def _decode_cbf_error(code: int) -> str:
-    messages = [msg for bit, msg in ERROR_MESSAGES.items() if code & bit]
-    return "; ".join(messages) if messages else f"Unknown CBF error (0x{code:x})"
-
-
-def _check_cbf(code: int, action: str) -> None:
-    if code != 0:
-        raise CBFError(f"cbflib failed during {action}: {_decode_cbf_error(code)}")
+def _try_cbf(fn: Callable[[], _T], default: _T) -> _T:
+    try:
+        return fn()
+    except Exception:
+        return default
 
 
 # --- Pure in-process helpers ---
 
 
 def parse_mime_header(stream: BinaryIO) -> dict[str, Any]:
-    """Extract the ``--CIF-BINARY-FORMAT-SECTION--`` MIME key-value header from a stream."""
+    """Extract the ``--CIF-BINARY-FORMAT-SECTION--`` MIME header from a binary stream.
+
+    :param stream: Binary stream positioned at or before the MIME section marker.
+    :returns: Mapping of recognized MIME header keys to parsed values, or an empty
+        mapping if no binary section marker is found.
+    """
     kv_pattern = re.compile(r"^(.+?):\s+(.+)$")
     bin_start = re.compile(r"^--CIF-BINARY-FORMAT-SECTION--")
     mime_header: dict[str, Any] = {}
@@ -202,7 +140,15 @@ def parse_mime_header(stream: BinaryIO) -> dict[str, Any]:
 
 
 def parse_minicbf_header(convention: str, contents: str) -> dict[str, Any]:
-    """Parse mini-CBF text header (``SLS_1.0`` / ``PILATUS_1.2``) into normalized fields."""
+    """Parse a mini-CBF text header into normalized frame metadata fields.
+
+    Supports the ``SLS_1.0`` and ``PILATUS_1.2`` header conventions.
+
+    :param convention: Header convention identifier from ``header_convention``.
+    :param contents: Raw mini-CBF header text from ``header_contents``.
+    :returns: Mapping of normalized metadata keys to parsed values, or an empty
+        mapping if the convention is unsupported.
+    """
     if convention == "XDS special" or convention not in HEADER_SPECS:
         return {}
 
@@ -228,7 +174,11 @@ def parse_minicbf_header(convention: str, contents: str) -> dict[str, Any]:
 
 
 def format_minicbf_header(frame: ImageFrame) -> bytes:
-    """Format an ``ImageFrame`` into a 4096-byte null-padded ``PILATUS_1.2`` mini-CBF header."""
+    """Format an ``ImageFrame`` into a 4096-byte null-padded ``PILATUS_1.2`` header.
+
+    :param frame: Diffraction frame whose metadata will be serialized.
+    :returns: UTF-8 encoded mini-CBF header padded with null bytes to at least 4096 bytes.
+    """
     header_text = (
         f"\n"
         f"# Detector: {frame.detector}, S/N {frame.serial_number}\n"
@@ -251,295 +201,200 @@ def format_minicbf_header(frame: ImageFrame) -> bytes:
 
 
 def compute_two_theta(geometry: Geometry) -> float:
-    """Compute detector two-theta angle in degrees from detector axes and beam vector."""
+    """Compute detector two-theta angle in degrees from detector axes and beam vector.
+
+    :param geometry: Experimental geometry containing detector axes and incident beam vector.
+    :returns: Detector two-theta angle in degrees.
+    """
     detector_norm = numpy.cross(geometry.detector[0], geometry.detector[1])
     cos_angle = float(numpy.clip(numpy.dot(detector_norm, geometry.beam), -1.0, 1.0))
     return float(numpy.degrees(numpy.arccos(cos_angle)))
 
 
-# --- Lazy portable C-FFI adapter ---
+# --- pycbf handle helpers ---
 
 
-class _CBFLibAdapter:
-    """Lazily loaded ctypes adapter around ``pycbf``'s shared library and ``libc``."""
+@contextmanager
+def _open_cbf_read(file_path: Path) -> Iterator[tuple[Any, Any, Any]]:
+    import pycbf
 
-    def __init__(self) -> None:
-        import pycbf
+    if not file_path.exists():
+        raise FileNotFoundError(f"CBF file not found: {file_path}")
 
-        self.cbflib = ct.cdll.LoadLibrary(pycbf._pycbf.__file__)
-        libc_name = ctypes.util.find_library("c")
-        if not libc_name:
-            libc_name = "msvcrt" if sys.platform == "win32" else "libc.so.6"
-        self.libc = ct.cdll.LoadLibrary(libc_name)
-        self._bind_signatures()
-
-    def _bind_signatures(self) -> None:
-        libc = self.libc
-        libc.fopen.argtypes = [ct.c_char_p, ct.c_char_p]
-        libc.fopen.restype = ct.c_void_p
-        libc.fclose.argtypes = [ct.c_void_p]
-        libc.fclose.restype = ct.c_int
-
-        lib = self.cbflib
-        lib.cbf_make_handle.argtypes = [ct.c_void_p]
-        lib.cbf_free_handle.argtypes = [ct.c_void_p]
-        lib.cbf_free_goniometer.argtypes = [ct.c_void_p]
-        lib.cbf_free_detector.argtypes = [ct.c_void_p]
-        lib.cbf_read_file.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int]
-        lib.cbf_read_widefile.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int]
-        lib.cbf_read_template.argtypes = [ct.c_void_p, ct.c_void_p]
-        lib.cbf_write_file.argtypes = [
-            ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_int
-        ]
-        lib.cbf_construct_goniometer.argtypes = [ct.c_void_p, ct.c_void_p]
-        lib.cbf_construct_detector.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint]
-        lib.cbf_require_reference_detector.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_uint]
-        lib.cbf_get_wavelength.argtypes = [ct.c_void_p, ct.POINTER(ct.c_double)]
-        lib.cbf_get_integration_time.argtypes = [ct.c_void_p, ct.c_uint, ct.POINTER(ct.c_double)]
-        lib.cbf_get_rotation_range.argtypes = [
-            ct.c_void_p, ct.c_uint, ct.POINTER(ct.c_double), ct.POINTER(ct.c_double)
-        ]
-        lib.cbf_get_pixel_size.argtypes = [
-            ct.c_void_p, ct.c_uint, ct.c_int, ct.POINTER(ct.c_double)
-        ]
-        lib.cbf_get_detector_distance.argtypes = [ct.c_void_p, ct.POINTER(ct.c_double)]
-        lib.cbf_get_detector_id.argtypes = [ct.c_void_p, ct.c_uint, ct.c_void_p]
-        lib.cbf_select_datablock.argtypes = [ct.c_void_p, ct.c_uint]
-        lib.cbf_find_category.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_find_column.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_get_value.argtypes = [ct.c_void_p, ct.c_void_p]
-        lib.cbf_get_overload.argtypes = [ct.c_void_p, ct.c_uint, ct.POINTER(ct.c_double)]
-        lib.cbf_new_datablock.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_new_category.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_new_column.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_set_value.argtypes = [ct.c_void_p, ct.c_char_p]
-        lib.cbf_get_beam_center.argtypes = [
-            ct.c_void_p,
-            ct.POINTER(ct.c_double),
-            ct.POINTER(ct.c_double),
-            ct.POINTER(ct.c_double),
-            ct.POINTER(ct.c_double),
-        ]
-        lib.cbf_get_detector_axis_slow.argtypes = [
-            ct.c_void_p, ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.POINTER(ct.c_double)
-        ]
-        lib.cbf_get_detector_axis_fast.argtypes = [
-            ct.c_void_p, ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.POINTER(ct.c_double)
-        ]
-        lib.cbf_get_rotation_axis.argtypes = [
-            ct.c_void_p, ct.c_uint, ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.POINTER(ct.c_double)
-        ]
-        lib.cbf_get_image.argtypes = [
-            ct.c_void_p, ct.c_uint, ct.c_uint, ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_size_t, ct.c_size_t
-        ]
-        lib.cbf_get_integerarray.argtypes = [
-            ct.c_void_p, ct.POINTER(ct.c_int), ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_size_t, ct.POINTER(ct.c_size_t)
-        ]
-        lib.cbf_set_integerarray_wdims.argtypes = [
-            ct.c_void_p, ct.c_uint, ct.c_int, ct.c_void_p, ct.c_size_t, ct.c_int, ct.c_size_t,
-            ct.c_char_p, ct.c_size_t, ct.c_size_t, ct.c_size_t, ct.c_size_t,
-        ]
-
-    @contextmanager
-    def open_read(self, file_path: Path) -> Iterator[tuple[ct.c_void_p, ct.c_void_p, ct.c_void_p]]:
-        handle = ct.c_void_p()
-        goniometer = ct.c_void_p()
-        detector = ct.c_void_p()
-        file_ptr = None
-        handle_owns_file = False
-
-        _check_cbf(self.cbflib.cbf_make_handle(ct.byref(handle)), "cbf_make_handle")
+    handle = pycbf.cbf_handle_struct()
+    goniometer = None
+    detector = None
+    try:
         try:
-            file_ptr = self.libc.fopen(str(file_path).encode("utf-8"), b"rb")
-            if not file_ptr:
-                raise OSError(f"Failed to open CBF file for reading: {file_path}")
-            # cbf_read_template takes ownership of file_ptr and closes it in cbf_free_handle
-            handle_owns_file = True
-            _check_cbf(self.cbflib.cbf_read_template(handle, file_ptr), "cbf_read_template")
-            self.cbflib.cbf_construct_goniometer(handle, ct.byref(goniometer))
-            self.cbflib.cbf_require_reference_detector(handle, ct.byref(detector), 0)
-            yield handle, goniometer, detector
-        finally:
-            if goniometer.value:
-                self.cbflib.cbf_free_goniometer(goniometer)
-            if detector.value:
-                self.cbflib.cbf_free_detector(detector)
-            if handle.value:
-                self.cbflib.cbf_free_handle(handle)
-            if file_ptr and not handle_owns_file:
-                self.libc.fclose(file_ptr)
-
-    @contextmanager
-    def open_write(self, file_path: Path) -> Iterator[tuple[ct.c_void_p, ct.c_void_p]]:
-        handle = ct.c_void_p()
-        file_ptr = None
-        _check_cbf(self.cbflib.cbf_make_handle(ct.byref(handle)), "cbf_make_handle")
-        try:
-            file_ptr = self.libc.fopen(str(file_path).encode("utf-8"), b"wb")
-            if not file_ptr:
-                raise OSError(f"Failed to open CBF file for writing: {file_path}")
-            yield handle, file_ptr
-        finally:
-            if handle.value:
-                self.cbflib.cbf_free_handle(handle)
-            # cbf_write_file with is_readable=1 does NOT close file_ptr on free; close safely?
-            # Note: cbflib's cbf_write_file closes file_ptr when is_readable=1 only via cbf_free_handle if attached.
-            # To avoid double-close, we pass is_readable=0 in write_frame and close explicitly here.
-            if file_ptr:
-                self.libc.fclose(file_ptr)
+            handle.read_template(str(file_path).encode("utf-8"))
+        except Exception as exc:
+            raise CBFError(f"pycbf failed during read_template: {exc}") from exc
+        goniometer = _try_cbf(handle.construct_goniometer, None)
+        detector = _try_cbf(lambda: handle.require_reference_detector(0), None)
+        yield handle, goniometer, detector
+    finally:
+        # Release child structs before parent handle
+        del detector, goniometer, handle
 
 
-_ADAPTER: Optional[_CBFLibAdapter] = None
-
-
-def _get_adapter() -> _CBFLibAdapter:
-    global _ADAPTER
-    if _ADAPTER is None:
-        _ADAPTER = _CBFLibAdapter()
-    return _ADAPTER
+def _get_detector_id(handle: Any) -> str:
+    try:
+        handle.find_category(b"diffrn_detector")
+        handle.find_column(b"id")
+        raw = handle.get_value()
+        if raw:
+            return raw.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        raw = handle.get_element_id(0)
+        if raw:
+            return raw.decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return "UNKNOWN"
 
 
 def _read_cbf_header_from_handle(
-    adapter: _CBFLibAdapter,
-    handle: ct.c_void_p,
-    goniometer: ct.c_void_p,
-    detector: ct.c_void_p,
+    handle: Any,
+    goniometer: Any,
+    detector: Any,
     mime_header: dict[str, Any],
     filename: str,
 ) -> dict[str, Any]:
-    lib = adapter.cbflib
     header: dict[str, Any] = {
         "format": "CBF",
         "two_theta": 0.0,
         "filename": filename,
     }
 
-    wavelength = ct.c_double(1.0)
-    lib.cbf_get_wavelength(handle, ct.byref(wavelength))
-    header["wavelength"] = wavelength.value
+    header["wavelength"] = float(_try_cbf(handle.get_wavelength, 1.0))
 
     x_size = mime_header.get("X-Binary-Size-Fastest-Dimension", 0)
     y_size = mime_header.get("X-Binary-Size-Second-Dimension", 0)
+    if x_size == 0 or y_size == 0:
+        img_size = _try_cbf(lambda: handle.get_image_size(0), None)
+        if img_size is not None:
+            y_size, x_size = int(img_size[0]), int(img_size[1])
     header["size"] = XYPair(x_size, y_size)
 
-    pixel_size = ct.c_double(0.1)
-    lib.cbf_get_pixel_size(handle, 0, 1, ct.byref(pixel_size))
-    header["pixel_size"] = XYPair(pixel_size.value, pixel_size.value)
+    px_x = float(_try_cbf(lambda: handle.get_pixel_size(0, 1), 0.1))
+    px_y = float(_try_cbf(lambda: handle.get_pixel_size(0, 2), px_x))
+    header["pixel_size"] = XYPair(px_x, px_y)
 
-    distance = ct.c_double(250.0)
-    if detector.value:
-        lib.cbf_get_detector_distance(detector, ct.byref(distance))
-    header["distance"] = distance.value
+    distance = 250.0
+    if detector is not None:
+        distance = float(_try_cbf(detector.get_detector_distance, 250.0))
+    header["distance"] = distance
 
-    x_center, y_center = ct.c_double(0.0), ct.c_double(0.0)
-    ix, iy = ct.c_double(x_size / 2.0), ct.c_double(y_size / 2.0)
-    if detector.value:
-        lib.cbf_get_beam_center(
-            detector, ct.byref(ix), ct.byref(iy), ct.byref(x_center), ct.byref(y_center)
-        )
-    header["center"] = XYPair(ix.value, iy.value)
+    ix, iy = x_size / 2.0, y_size / 2.0
+    if detector is not None:
+        beam_center = _try_cbf(detector.get_beam_center, None)
+        if beam_center is not None:
+            ix, iy = float(beam_center[0]), float(beam_center[1])
+    header["center"] = XYPair(ix, iy)
 
-    exposure = ct.c_double(0.0)
-    lib.cbf_get_integration_time(handle, 0, ct.byref(exposure))
-    header["exposure"] = exposure.value
+    header["exposure"] = float(_try_cbf(handle.get_integration_time, 0.0))
 
-    start_angle, delta_angle = ct.c_double(0.0), ct.c_double(0.0)
-    if goniometer.value:
-        lib.cbf_get_rotation_range(goniometer, 0, ct.byref(start_angle), ct.byref(delta_angle))
-    header["start_angle"] = start_angle.value
-    header["delta_angle"] = delta_angle.value
+    start_angle, delta_angle = 0.0, 0.0
+    if goniometer is not None:
+        rot_range = _try_cbf(goniometer.get_rotation_range, None)
+        if rot_range is not None:
+            start_angle, delta_angle = float(rot_range[0]), float(rot_range[1])
+    header["start_angle"] = start_angle
+    header["delta_angle"] = delta_angle
 
-    ovl = ct.c_double(0.0)
-    lib.cbf_get_overload(handle, 0, ct.byref(ovl))
-    header["cutoff_value"] = ovl.value
+    header["cutoff_value"] = float(_try_cbf(lambda: handle.get_overload(0), 0.0))
 
-    gonio_x, gonio_y, gonio_z = ct.c_double(1.0), ct.c_double(0.0), ct.c_double(0.0)
-    xaxis_x, xaxis_y, xaxis_z = ct.c_double(1.0), ct.c_double(0.0), ct.c_double(0.0)
-    yaxis_x, yaxis_y, yaxis_z = ct.c_double(0.0), ct.c_double(1.0), ct.c_double(0.0)
-    if detector.value:
-        lib.cbf_get_detector_axis_fast(detector, ct.byref(xaxis_x), ct.byref(xaxis_y), ct.byref(xaxis_z))
-        lib.cbf_get_detector_axis_slow(detector, ct.byref(yaxis_x), ct.byref(yaxis_y), ct.byref(yaxis_z))
-    if goniometer.value:
-        lib.cbf_get_rotation_axis(
-            goniometer, 0, ct.byref(gonio_x), ct.byref(gonio_y), ct.byref(gonio_z)
-        )
+    fast_axis = (1.0, 0.0, 0.0)
+    slow_axis = (0.0, 1.0, 0.0)
+    gonio_axis = (1.0, 0.0, 0.0)
+    if detector is not None:
+        fast = _try_cbf(detector.get_detector_axis_fast, None)
+        if fast is not None:
+            fast_axis = (float(fast[0]), float(fast[1]), float(fast[2]))
+        slow = _try_cbf(detector.get_detector_axis_slow, None)
+        if slow is not None:
+            slow_axis = (float(slow[0]), float(slow[1]), float(slow[2]))
+    if goniometer is not None:
+        rot = _try_cbf(goniometer.get_rotation_axis, None)
+        if rot is not None:
+            gonio_axis = (float(rot[0]), float(rot[1]), float(rot[2]))
 
     geometry = Geometry(
-        detector=(
-            (xaxis_x.value, xaxis_y.value, xaxis_z.value),
-            (yaxis_x.value, yaxis_y.value, yaxis_z.value),
-        ),
-        goniometer=(gonio_x.value, gonio_y.value, gonio_z.value),
+        detector=(fast_axis, slow_axis),
+        goniometer=gonio_axis,
         beam=(0.0, 0.0, 1.0),
     )
     header["geometry"] = geometry
     header["two_theta"] = compute_two_theta(geometry)
-
-    detector_name = ct.c_char_p()
-    lib.cbf_get_detector_id(handle, 0, ct.byref(detector_name))
-    header["detector"] = detector_name.value.decode("utf-8") if detector_name.value else "UNKNOWN"
+    header["detector"] = _get_detector_id(handle)
 
     # Fall back to mini-CBF text header when full-CBF rotation/exposure metadata is absent
     if header["delta_angle"] == 0.0 and header["exposure"] == 0.0:
-        mini_cbf_type = ct.c_char_p()
-        mini_cbf_header = ct.c_char_p()
-        status = lib.cbf_select_datablock(handle, ct.c_uint(0))
-        status |= lib.cbf_find_category(handle, b"array_data")
-        status |= lib.cbf_find_column(handle, b"header_convention")
-        status |= lib.cbf_get_value(handle, ct.byref(mini_cbf_type))
-        status |= lib.cbf_find_column(handle, b"header_contents")
-        status |= lib.cbf_get_value(handle, ct.byref(mini_cbf_header))
-
-        if status == 0 and mini_cbf_type.value and mini_cbf_header.value:
-            mini_updates = parse_minicbf_header(
-                mini_cbf_type.value.decode("utf-8"),
-                mini_cbf_header.value.decode("utf-8", errors="replace"),
-            )
-            header.update(mini_updates)
+        try:
+            handle.select_datablock(0)
+            handle.find_category(b"array_data")
+            handle.find_column(b"header_convention")
+            mini_cbf_type = handle.get_value()
+            handle.find_column(b"header_contents")
+            mini_cbf_header = handle.get_value()
+            if mini_cbf_type and mini_cbf_header:
+                mini_updates = parse_minicbf_header(
+                    mini_cbf_type.decode("utf-8"),
+                    mini_cbf_header.decode("utf-8", errors="replace"),
+                )
+                header.update(mini_updates)
+        except Exception:
+            pass
 
     return header
 
 
 def _read_cbf_pixels_from_handle(
-    adapter: _CBFLibAdapter,
-    handle: ct.c_void_p,
+    handle: Any,
     header: dict[str, Any],
     mime_header: dict[str, Any],
 ) -> NDArray:
-    lib = adapter.cbflib
-    data_type = DATA_TYPES[mime_header.get("X-Binary-Element-Type", "signed 32-bit integer")]
-    element_size = data_type.itemsize
-    num_elements = header["size"].x * header["size"].y
-    buf = ct.create_string_buffer(num_elements * element_size)
+    nx = int(header["size"].x)
+    ny = int(header["size"].y)
+    fallback_dtype = DATA_TYPES[mime_header.get("X-Binary-Element-Type", "signed 32-bit integer")]
 
-    status = lib.cbf_get_image(
-        handle, 0, 0, ct.byref(buf), element_size, 1, header["size"].x, header["size"].y
-    )
-    if status != 0:
-        status = lib.cbf_select_datablock(handle, ct.c_uint(0))
-        status |= lib.cbf_find_category(handle, b"array_data")
-        status |= lib.cbf_find_column(handle, b"data")
-        binary_id = ct.c_int(mime_header.get("X-Binary-ID", 1))
-        elements_read = ct.c_size_t()
-        status |= lib.cbf_get_integerarray(
-            handle,
-            ct.byref(binary_id),
-            ct.byref(buf),
-            element_size,
-            1,
-            ct.c_size_t(num_elements),
-            ct.byref(elements_read),
+    try:
+        handle.select_datablock(0)
+        handle.find_category(b"array_data")
+        handle.find_column(b"data")
+        params = handle.get_integerarrayparameters_wdims()
+        elsize, elsigned = int(params[2]), int(params[3])
+        dimfast, dimmid = int(params[9]), int(params[10])
+        dtype = numpy.dtype(f"{'i' if elsigned else 'u'}{elsize}")
+        raw = handle.get_integerarray_as_string()
+        shape = (dimmid or ny, dimfast or nx)
+        return numpy.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+    except Exception:
+        pass
+
+    try:
+        raw = handle.get_image_as_string(
+            0, fallback_dtype.itemsize, int(fallback_dtype.kind == "i"), ny, nx
         )
-        _check_cbf(status, "cbf_get_integerarray")
-
-    return numpy.frombuffer(buf, dtype=data_type).reshape(header["size"].y, header["size"].x).copy()
+        return numpy.frombuffer(raw, dtype=fallback_dtype).reshape(ny, nx).copy()
+    except Exception as exc:
+        raise CBFError(f"pycbf failed reading pixel array: {exc}") from exc
 
 
 class CBFDataSet(FileSeriesDataSet):
-    """Reader/writer for full-CBF and mini-CBF diffraction images."""
+    """Reader and writer for full-CBF and mini-CBF diffraction frames."""
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
+        """Identify whether a binary stream starts with the CBF magic prefix.
+
+        :param file: Open binary stream positioned at the beginning of the file.
+        :param extension: File extension associated with the stream.
+        :returns: Non-empty tuple of descriptive format tags if recognized, otherwise
+            an empty tuple.
+        """
         magic = b"###CBF: "
         if file.read(len(magic)) == magic:
             return ("CBF Area Detector Image",)
@@ -547,69 +402,77 @@ class CBFDataSet(FileSeriesDataSet):
 
     @classmethod
     def save_frame(cls, file_path: Union[PathLike, str], frame: ImageFrame) -> None:
+        """Write a single ``ImageFrame`` to disk as a byte-offset compressed mini-CBF file.
+
+        :param file_path: Destination path for the written CBF file.
+        :param frame: Diffraction frame containing metadata and pixel data to save.
+        :raises ValueError: If ``frame.data`` is ``None``.
+        :raises CBFError: If ``pycbf`` fails while encoding or writing the file.
+        """
         if frame.data is None:
             raise ValueError("Cannot save ImageFrame with no pixel data")
 
-        adapter = _get_adapter()
-        lib = adapter.cbflib
+        import pycbf
+
         header_content = format_minicbf_header(frame)
+        arr = numpy.ascontiguousarray(frame.data)
+        if arr.dtype.byteorder not in ("=", "|"):
+            arr = arr.astype(arr.dtype.newbyteorder("="))
+        byte_order = pycbf.get_local_integer_byte_order()
 
-        with adapter.open_write(Path(file_path)) as (cbf_data, file_pointer):
-            _check_cbf(lib.cbf_new_datablock(cbf_data, b"image_1"), "cbf_new_datablock")
-            _check_cbf(lib.cbf_new_category(cbf_data, b"array_data"), "cbf_new_category")
-            _check_cbf(lib.cbf_new_column(cbf_data, b"header_convention"), "cbf_new_column")
-            _check_cbf(lib.cbf_set_value(cbf_data, b"PILATUS_1.2"), "cbf_set_value")
-            _check_cbf(lib.cbf_new_column(cbf_data, b"header_contents"), "cbf_new_column")
-            _check_cbf(lib.cbf_set_value(cbf_data, header_content), "cbf_set_value")
+        handle = pycbf.cbf_handle_struct()
+        try:
+            handle.new_datablock(b"image_1")
+            handle.new_category(b"array_data")
+            handle.new_column(b"header_convention")
+            handle.set_value(b"PILATUS_1.2")
+            handle.new_column(b"header_contents")
+            handle.set_value(header_content)
 
-            _check_cbf(lib.cbf_new_category(cbf_data, b"array_data"), "cbf_new_category")
-            _check_cbf(lib.cbf_new_column(cbf_data, b"data"), "cbf_new_column")
-
-            data_buf = ct.create_string_buffer(frame.data.tobytes())
-            byte_order = f"{BYTE_ORDERING.get(frame.data.dtype.byteorder, 'little')}_endian".encode(
-                "utf-8"
+            handle.new_category(b"array_data")
+            handle.new_column(b"data")
+            handle.set_integerarray_wdims_fs(
+                pycbf.CBF_BYTE_OFFSET,
+                1,
+                arr.tobytes(),
+                arr.itemsize,
+                int(arr.dtype.kind == "i"),
+                arr.size,
+                byte_order,
+                int(frame.size.x),
+                int(frame.size.y),
+                1,
+                0,
             )
-            _check_cbf(
-                lib.cbf_set_integerarray_wdims(
-                    cbf_data,
-                    Flags.BYTE_OFFSET,
-                    1,
-                    ct.byref(data_buf),
-                    ct.c_size_t(frame.data.itemsize),
-                    int(frame.data.dtype.kind == "i"),
-                    frame.size.x * frame.size.y,
-                    byte_order,
-                    ct.c_size_t(frame.size.x),
-                    ct.c_size_t(frame.size.y),
-                    0,
-                    0,
-                ),
-                "cbf_set_integerarray_wdims",
+            handle.write_file(
+                str(Path(file_path)).encode("utf-8"),
+                pycbf.CBF,
+                pycbf.MSG_DIGEST | pycbf.MIME_HEADERS | pycbf.PAD_4K,
+                pycbf.ENC_NONE,
             )
-            # Pass is_readable=0 so open_write's finally closes file_pointer cleanly
-            _check_cbf(
-                lib.cbf_write_file(
-                    cbf_data,
-                    file_pointer,
-                    0,
-                    0,
-                    Flags.MSG_DIGEST | Flags.MIME_HEADERS | Flags.PAD_4K,
-                    0,
-                ),
-                "cbf_write_file",
-            )
+        except Exception as exc:
+            raise CBFError(f"pycbf failed while saving {file_path}: {exc}") from exc
+        finally:
+            del handle
 
     def read_file(self, filename: Union[PathLike, str]) -> tuple[dict[str, Any], NDArray]:
+        """Read normalized header metadata and pixel intensities from a CBF file.
+
+        :param filename: Path to the CBF file to read.
+        :returns: Two-tuple of ``(header, data)`` where ``header`` is a normalized
+            metadata dictionary and ``data`` is a writable 2D pixel array.
+        :raises FileNotFoundError: If ``filename`` does not exist.
+        :raises CBFError: If ``pycbf`` fails while parsing the file or decoding pixels.
+        """
         file_path = Path(filename)
         with open(file_path, "rb") as stream:
             mime_header = parse_mime_header(stream)
 
-        adapter = _get_adapter()
-        with adapter.open_read(file_path) as (handle, goniometer, detector):
+        with _open_cbf_read(file_path) as (handle, goniometer, detector):
             header = _read_cbf_header_from_handle(
-                adapter, handle, goniometer, detector, mime_header, file_path.name
+                handle, goniometer, detector, mime_header, file_path.name
             )
-            data = _read_cbf_pixels_from_handle(adapter, handle, header, mime_header)
+            data = _read_cbf_pixels_from_handle(handle, header, mime_header)
         return header, data
 
     @classmethod
@@ -619,6 +482,15 @@ class CBFDataSet(FileSeriesDataSet):
         frame: Optional[int] = None,
         tags: tuple[str, ...] = (),
     ) -> dict[str, Any]:
+        """Read normalized header metadata from a CBF file without decoding pixel data.
+
+        :param file_path: Path to the CBF file or a member of a CBF file series.
+        :param frame: Optional frame index within the file series to inspect.
+        :param tags: Optional format tags returned by :meth:`identify`.
+        :returns: Serialized frame metadata dictionary excluding pixel data.
+        :raises FileNotFoundError: If the target CBF file does not exist.
+        :raises CBFError: If ``pycbf`` fails while reading the file header.
+        """
         target_path = file_path
         if frame is not None:
             params = find_sweep(file_path)
@@ -627,10 +499,9 @@ class CBFDataSet(FileSeriesDataSet):
         with open(target_path, "rb") as stream:
             mime_header = parse_mime_header(stream)
 
-        adapter = _get_adapter()
-        with adapter.open_read(target_path) as (handle, goniometer, detector):
+        with _open_cbf_read(target_path) as (handle, goniometer, detector):
             header = _read_cbf_header_from_handle(
-                adapter, handle, goniometer, detector, mime_header, target_path.name
+                handle, goniometer, detector, mime_header, target_path.name
             )
         frame_obj = build_frame(header, data=None)
         result = asdict(frame_obj)
