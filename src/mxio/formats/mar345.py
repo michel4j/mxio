@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from parsefire import parser
 
 from mxio.dataset import FileSeriesDataSet
+from mxio.formats._pycbf import import_pycbf
 from mxio.formats._binary import unpack_specs
 from mxio.types import Geometry, XYPair
 
@@ -161,7 +162,7 @@ class MAR345DataSet(FileSeriesDataSet):
         :param filename: Path to the MAR345 Frame file.
         :returns: Two-tuple of ``(header, data)``.
         """
-        from pycbf.img import Img
+        Img = import_pycbf("img").Img
 
         file_path = Path(filename)
         with open(file_path, "rb") as stream:

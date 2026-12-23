@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 from parsefire import parser
 
 from mxio.dataset import FileSeriesDataSet
+from mxio.formats._pycbf import import_pycbf
 from mxio.sweep import find_sweep
 from mxio.types import Geometry, ImageFrame, XYPair, build_frame
 
@@ -217,7 +218,7 @@ def compute_two_theta(geometry: Geometry) -> float:
 
 @contextmanager
 def _open_cbf_read(file_path: Path) -> Iterator[tuple[Any, Any, Any]]:
-    import pycbf
+    pycbf = import_pycbf()
 
     if not file_path.exists():
         raise FileNotFoundError(f"CBF file not found: {file_path}")
@@ -413,7 +414,7 @@ class CBFDataSet(FileSeriesDataSet):
         if frame.data is None:
             raise ValueError("Cannot save ImageFrame with no pixel data")
 
-        import pycbf
+        pycbf = import_pycbf()
 
         header_content = format_minicbf_header(frame)
         arr = numpy.ascontiguousarray(frame.data)
