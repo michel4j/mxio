@@ -31,3 +31,7 @@ _Avoid_: Live dataset, socket dataset
 **Series**:
 A single diffraction acquisition delivered over a Stream, bounded by a header, its sequence of Frames, and an end-of-series marker.
 _Avoid_: Stream dataset, live run, acquisition
+
+**Pixel Mask**:
+A 2D per-pixel bitmask matching detector dimensions that flags unmeasured or defective pixels across a DataSet or Series.
+_Avoid_: Bad pixel map, untrusted mask, static mask
