@@ -17,7 +17,14 @@ from numpy.typing import NDArray
 
 from mxio.dataset import ContainerDataSet, DataSet
 from mxio.sweep import compress_sweeps, split_frame_path
-from mxio.types import Geometry, ImageFrame, SIGNED_PIXEL_DTYPES, XYPair, build_frame
+from mxio.types import (
+    Geometry,
+    ImageFrame,
+    SIGNED_PIXEL_DTYPES,
+    XYPair,
+    build_frame,
+    coerce_pixel_mask_uint32,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -365,12 +372,84 @@ def _write_chunk_file(
         ds.attrs["image_nr_high"] = int(high_index)
 
 
+_PIXEL_MASK_PATHS: tuple[str, ...] = (
+    "/entry/instrument/detector/pixel_mask",
+    "/entry/instrument/detector/detectorSpecific/pixel_mask",
+)
+_SIGNED_VIEW_FORMATS: tuple[str, ...] = ("HDF5", "NXmx", "Eiger Stream")
+
+
+def _validate_pixel_mask_override(
+    pixel_mask: Union[NDArray, bool],
+) -> Union[bool, NDArray[numpy.uint32]]:
+    """Validate an explicit ``pixel_mask`` override before touching the filesystem."""
+    if isinstance(pixel_mask, bool):
+        if pixel_mask:
+            raise ValueError("pixel_mask=True is not supported; pass False or a 2D ndarray")
+        return False
+    if not isinstance(pixel_mask, numpy.ndarray):
+        raise ValueError(
+            f"pixel_mask must be a 2D numpy.ndarray, False, or None; got {type(pixel_mask).__name__}"
+        )
+    if pixel_mask.ndim != 2:
+        raise ValueError(
+            f"pixel_mask must be 2D; got {pixel_mask.ndim}D array with shape {pixel_mask.shape}"
+        )
+    return coerce_pixel_mask_uint32(pixel_mask)
+
+
+def _derive_pixel_mask(first_frame: ImageFrame) -> NDArray[numpy.uint32]:
+    """Derive a uint32 pixel mask from ``first_frame.data`` using negative pixels only."""
+    data = first_frame.data
+    if data is None:
+        raise ValueError("Cannot derive pixel_mask from ImageFrame with no pixel data")
+    mask = numpy.zeros(data.shape, dtype=numpy.uint32)
+    if data.dtype.kind == "i":
+        mask[data == -1] = numpy.uint32(0x1)
+        if first_frame.format not in _SIGNED_VIEW_FORMATS:
+            mask[data <= -2] = numpy.uint32(0x2)
+    return mask
+
+
+def _resolve_pixel_mask(
+    validated_override: Union[bool, NDArray[numpy.uint32], None],
+    data: Union[DataSet, Iterable[ImageFrame]],
+    first_frame: ImageFrame,
+) -> NDArray[numpy.uint32]:
+    """Resolve the final ``uint32`` ``(ny, nx)`` mask to emit in the master file."""
+    if first_frame.data is None:
+        raise ValueError("Cannot save ImageFrame with no pixel data")
+    expected_shape = first_frame.data.shape
+
+    if validated_override is False:
+        return numpy.zeros(expected_shape, dtype=numpy.uint32)
+    if isinstance(validated_override, numpy.ndarray):
+        if validated_override.shape != expected_shape:
+            raise ValueError(
+                f"pixel_mask shape {validated_override.shape} does not match frame shape {expected_shape}"
+            )
+        return validated_override
+
+    source_mask = getattr(data, "pixel_mask", None)
+    if source_mask is not None:
+        coerced = _validate_pixel_mask_override(source_mask)
+        if isinstance(coerced, numpy.ndarray):
+            if coerced.shape != expected_shape:
+                raise ValueError(
+                    f"source pixel_mask shape {coerced.shape} does not match frame shape {expected_shape}"
+                )
+            return coerced
+
+    return _derive_pixel_mask(first_frame)
+
+
 def _write_master_file(
     master_path: Path,
     first_frame: ImageFrame,
     start_angles: list[float],
     section_links: list[tuple[str, str]],
     schema: HDF5Schema,
+    pixel_mask: NDArray[numpy.uint32],
 ) -> None:
     is_nxmx = schema is NXMX_SCHEMA
     geom = first_frame.geometry
@@ -429,6 +508,14 @@ def _write_master_file(
             det_spec.create_dataset(
                 "countrate_correction_count_cutoff", data=int(first_frame.cutoff_value)
             )
+        mask_ds = detector.create_dataset(
+            "pixel_mask",
+            data=numpy.asarray(pixel_mask, dtype=numpy.uint32),
+            chunks=None,
+            compression=None,
+        )
+        det_spec["pixel_mask"] = mask_ds
+        detector.create_dataset("pixel_mask_applied", data=numpy.uint8(0))
 
         det_gonio = detector.create_group("goniometer")
         tt = det_gonio.create_dataset("two_theta", data=float(first_frame.two_theta))
@@ -535,6 +622,8 @@ class HDF5DataSet(ContainerDataSet):
     schema: HDF5Schema
     start_angles: NDArray
     _base_header: dict[str, Any]
+    _pixel_mask_loaded: bool = False
+    _pixel_mask_cache: Optional[NDArray[numpy.uint32]] = None
 
     @classmethod
     def identify(cls, file: BinaryIO, extension: str) -> tuple[str, ...]:
@@ -578,6 +667,8 @@ class HDF5DataSet(ContainerDataSet):
         self._base_header, self.start_angles = _parse_hdf5_header(
             self.file, self.reference, self.schema
         )
+        self._pixel_mask_loaded = False
+        self._pixel_mask_cache = None
 
         target_index = (
             self._initial_frame
@@ -593,6 +684,59 @@ class HDF5DataSet(ContainerDataSet):
         if getattr(self, "file", None) is not None:
             self.file.close()
             self.file = None
+
+    @property
+    def pixel_mask(self) -> Optional[NDArray[numpy.uint32]]:
+        """Lazily read and cache the 2D ``uint32`` pixel mask from the master file."""
+        if self._pixel_mask_loaded:
+            return self._pixel_mask_cache
+        if self.file is None:
+            raise RuntimeError("HDF5DataSet file handle is closed")
+
+        self._pixel_mask_loaded = True
+        self._pixel_mask_cache = None
+
+        mask_path: Optional[str] = None
+        for candidate in _PIXEL_MASK_PATHS:
+            if candidate in self.file:
+                mask_path = candidate
+                break
+        if mask_path is None:
+            return None
+
+        try:
+            raw_mask = numpy.asarray(self.file[mask_path][()])
+            if raw_mask.ndim != 2:
+                logger.warning(
+                    "Ignoring pixel_mask at %s in %s: expected 2D array, got %dD with shape %s",
+                    mask_path,
+                    self.reference,
+                    raw_mask.ndim,
+                    raw_mask.shape,
+                )
+                return None
+            size = self._base_header.get("size")
+            if size is not None:
+                expected_shape = (int(size.y), int(size.x))
+                if raw_mask.shape != expected_shape:
+                    logger.warning(
+                        "Ignoring pixel_mask at %s in %s: shape %s does not match detector size %s",
+                        mask_path,
+                        self.reference,
+                        raw_mask.shape,
+                        expected_shape,
+                    )
+                    return None
+            self._pixel_mask_cache = coerce_pixel_mask_uint32(raw_mask)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            logger.warning(
+                "Ignoring unreadable/invalid pixel_mask at %s in %s: %s",
+                mask_path,
+                self.reference,
+                exc,
+            )
+            self._pixel_mask_cache = None
+        return self._pixel_mask_cache
 
     def extract_field(
         self, field: str, array: bool = False, index: Union[slice, int, tuple] = ()
@@ -690,6 +834,7 @@ class HDF5DataSet(ContainerDataSet):
         frames_per_file: int = 200,
         compression: Optional[str] = "bitshuffle",
         overwrite: bool = False,
+        pixel_mask: Optional[Union[NDArray, bool]] = None,
     ) -> Path:
         """Save a :class:`DataSet` or iterable of :class:`ImageFrame` objects as an HDF5/NXmx Container.
 
@@ -715,6 +860,10 @@ class HDF5DataSet(ContainerDataSet):
                 f"Unsupported compression {compression!r}; expected 'bitshuffle', 'gzip', or None"
             )
 
+        validated_override: Union[bool, NDArray[numpy.uint32], None] = None
+        if pixel_mask is not None:
+            validated_override = _validate_pixel_mask_override(pixel_mask)
+
         selected_schema = _schema_by_name(schema)
         master_path = Path(path)
         prefix = _data_file_prefix(master_path)
@@ -725,6 +874,7 @@ class HDF5DataSet(ContainerDataSet):
         start_angles: list[float] = []
         section_links: list[tuple[str, str]] = []
         first_frame: Optional[ImageFrame] = None
+        resolved_mask: Optional[NDArray[numpy.uint32]] = None
 
         if isinstance(data, DataSet):
             series = numpy.asarray(data.series, dtype=int)
@@ -746,6 +896,12 @@ class HDF5DataSet(ContainerDataSet):
                     section_idx += 1
                     cur = high + 1
 
+            first_idx = chunk_plan[0][2]
+            first_frame = data.get_frame(first_idx)
+            if first_frame is None:
+                raise ValueError(f"Frame {first_idx} could not be loaded from DataSet")
+            resolved_mask = _resolve_pixel_mask(validated_override, data, first_frame)
+
             master_path.parent.mkdir(parents=True, exist_ok=True)
             for section_name, chunk_path, low, high in chunk_plan:
                 chunk_frames: list[ImageFrame] = []
@@ -753,20 +909,19 @@ class HDF5DataSet(ContainerDataSet):
                     frame = data.get_frame(frame_idx)
                     if frame is None:
                         raise ValueError(f"Frame {frame_idx} could not be loaded from DataSet")
-                    if first_frame is None:
-                        first_frame = frame
                     chunk_frames.append(frame)
                     start_angles.append(float(frame.start_angle))
                 _write_chunk_file(chunk_path, chunk_frames, low, high, compression)
                 section_links.append((section_name, chunk_path.name))
         else:
-            master_path.parent.mkdir(parents=True, exist_ok=True)
             section_idx = 1
             next_index = 1
             batch: list[ImageFrame] = []
             for frame in data:
                 if first_frame is None:
                     first_frame = frame
+                    resolved_mask = _resolve_pixel_mask(validated_override, data, first_frame)
+                    master_path.parent.mkdir(parents=True, exist_ok=True)
                 batch.append(frame)
                 start_angles.append(float(frame.start_angle))
                 if len(batch) >= frames_per_file:
@@ -793,8 +948,15 @@ class HDF5DataSet(ContainerDataSet):
                 _write_chunk_file(chunk_path, batch, low, high, compression)
                 section_links.append((section_name, chunk_name))
 
-        if first_frame is None:
+        if first_frame is None or resolved_mask is None:
             raise ValueError("Cannot save an empty sequence of frames")
 
-        _write_master_file(master_path, first_frame, start_angles, section_links, selected_schema)
+        _write_master_file(
+            master_path,
+            first_frame,
+            start_angles,
+            section_links,
+            selected_schema,
+            resolved_mask,
+        )
         return master_path

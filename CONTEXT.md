@@ -25,7 +25,7 @@ A contiguous range `(start, end)` of integer Frame indices present in a DataSet.
 _Avoid_: Wedge, range, segment
 
 **Stream**:
-A live network feed of diffraction Frames delivered over ZeroMQ rather than read from disk, which may carry one or more Series over a single connection.
+A live network feed of diffraction Frames delivered over ZeroMQ rather than read from disk.
 _Avoid_: Live dataset, socket dataset
 
 **Series**:

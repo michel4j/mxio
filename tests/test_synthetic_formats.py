@@ -9,7 +9,7 @@ import h5py
 import numpy
 import tifffile
 
-from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header, save_dataset
+from mxio import DataSet, Geometry, ImageFrame, XYPair, read_header, read_image, save_dataset
 from mxio.formats import cbf
 from mxio.formats.eiger import EigerSeries, EigerStream
 from mxio.formats.hdf5 import HDF5DataSet
@@ -941,6 +941,296 @@ class TestHighLevelEigerStream(unittest.TestCase):
         ):
             with self.assertRaises(ImportError):
                 EigerStream("tcp://eiger-host:9999", socket_type="PULL")
+
+
+class TestPixelMask(unittest.TestCase):
+    @staticmethod
+    def _make_frame(data: numpy.ndarray, fmt: str = "SMV", start_angle: float = 0.0) -> ImageFrame:
+        ny, nx = data.shape
+        return ImageFrame(
+            filename="test_0001.img",
+            format=fmt,
+            detector="TEST",
+            size=XYPair(nx, ny),
+            pixel_size=XYPair(0.1, 0.1),
+            exposure=1.0,
+            wavelength=1.0,
+            distance=100.0,
+            center=XYPair(nx / 2.0, ny / 2.0),
+            two_theta=0.0,
+            start_angle=start_angle,
+            delta_angle=0.5,
+            cutoff_value=65535,
+            geometry=Geometry(
+                detector=((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+                goniometer=(1.0, 0.0, 0.0),
+                beam=(0.0, 0.0, 1.0),
+                polarization=(0.0, 1.0, 0.0),
+            ),
+            average=0.0,
+            minimum=0.0,
+            maximum=0.0,
+            overloads=0,
+            sigma=0.0,
+            data=data,
+        )
+
+    @staticmethod
+    def _stream_header(
+        extra_parts: list[bytes] | None = None,
+    ) -> list[bytes]:
+        preamble = json.dumps({"series": 1}).encode("utf-8")
+        info = json.dumps(
+            {
+                "description": "Eiger 4M",
+                "detector_number": "E-01",
+                "two_theta_start": 0.0,
+                "x_pixel_size": 0.000075,
+                "y_pixel_size": 0.000075,
+                "count_time": 0.05,
+                "wavelength": 0.98,
+                "detector_distance": 0.2,
+                "beam_center_x": 2.0,
+                "beam_center_y": 1.5,
+                "sensor_thickness": 0.00045,
+                "x_pixels_in_detector": 4,
+                "y_pixels_in_detector": 3,
+                "bit_depth_readout": 16,
+                "nframes_sum": 1,
+                "omega_start": 0.0,
+                "omega_increment": 0.5,
+                "nimages": 2,
+                "ntrigger": 1,
+            }
+        ).encode("utf-8")
+        parts = [preamble, info]
+        if extra_parts:
+            parts.extend(extra_parts)
+        return parts
+
+    def test_master_file_layout_both_schemas(self):
+        pixels = numpy.full((3, 4), 10, dtype=numpy.uint16)
+        frame = self._make_frame(pixels, fmt="SMV")
+
+        for schema in ("nxmx", "hdf5"):
+            with self.subTest(schema=schema), tempfile.TemporaryDirectory() as tmpdir:
+                master_path = Path(tmpdir) / f"run_{schema}_master.h5"
+                save_dataset(
+                    master_path,
+                    [frame],
+                    schema=schema,
+                    compression="gzip",
+                )
+                with h5py.File(master_path, "r") as h5f:
+                    ds = h5f["/entry/instrument/detector/pixel_mask"]
+                    self.assertEqual(ds.dtype, numpy.uint32)
+                    self.assertEqual(ds.shape, (3, 4))
+                    self.assertIsNone(ds.chunks)
+                    self.assertIsNone(ds.compression)
+                    numpy.testing.assert_array_equal(ds[()], numpy.zeros((3, 4), dtype=numpy.uint32))
+
+                    link = h5f.get("/entry/instrument/detector/detectorSpecific/pixel_mask", getlink=True)
+                    self.assertIsInstance(link, h5py.HardLink)
+                    self.assertEqual(
+                        h5f["/entry/instrument/detector/detectorSpecific/pixel_mask"].id,
+                        ds.id,
+                    )
+
+                    applied = h5f["/entry/instrument/detector/pixel_mask_applied"]
+                    self.assertEqual(applied.shape, ())
+                    self.assertEqual(applied.dtype, numpy.uint8)
+                    self.assertEqual(int(applied[()]), 0)
+
+                hdr = read_header(master_path)
+                self.assertNotIn("pixel_mask", hdr)
+
+    def test_derivation_rules_and_first_frame_only(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Unsigned uint16 with 65535 -> all-zero mask
+            u16 = numpy.array([[0, 65535], [10, 65535]], dtype=numpy.uint16)
+            m1 = Path(tmpdir) / "u16_master.h5"
+            save_dataset(m1, [self._make_frame(u16, fmt="SMV")], compression=None)
+            with read_image(m1) as dset:
+                numpy.testing.assert_array_equal(dset.pixel_mask, numpy.zeros((2, 2), dtype=numpy.uint32))
+
+            # 2. Signed view (HDF5/NXmx/Eiger Stream): -1 -> 0x1, <= -2 ignored
+            for fmt in ("HDF5", "NXmx", "Eiger Stream"):
+                arr = numpy.array([[-1, -2], [-100, 5]], dtype=numpy.int16)
+                out = Path(tmpdir) / f"{fmt.replace(' ', '_')}_master.h5"
+                save_dataset(out, [self._make_frame(arr, fmt=fmt)], compression=None)
+                with read_image(out) as dset:
+                    expected = numpy.array([[1, 0], [0, 0]], dtype=numpy.uint32)
+                    numpy.testing.assert_array_equal(dset.pixel_mask, expected)
+
+            # 3. Other signed format: -1 -> 0x1, <= -2 -> 0x2; first frame only
+            f1 = self._make_frame(numpy.array([[-1, -2], [-5, 7]], dtype=numpy.int32), fmt="CBF", start_angle=0.0)
+            f2 = self._make_frame(numpy.array([[1, 2], [3, -1]], dtype=numpy.int32), fmt="CBF", start_angle=0.5)
+            m3 = Path(tmpdir) / "cbf_signed_master.h5"
+            save_dataset(m3, [f1, f2], compression=None)
+            with read_image(m3) as dset:
+                expected = numpy.array([[1, 2], [2, 0]], dtype=numpy.uint32)
+                numpy.testing.assert_array_equal(dset.pixel_mask, expected)
+
+    def test_source_mask_preserved_verbatim_and_override_validation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_pixels = numpy.array([[-1, -2], [3, 4]], dtype=numpy.int32)
+            src_mask = numpy.array([[0, 0x10], [0, 0]], dtype=numpy.uint32)
+            src_path = Path(tmpdir) / "src_master.h5"
+            save_dataset(
+                src_path,
+                [self._make_frame(src_pixels, fmt="CBF")],
+                compression=None,
+                pixel_mask=src_mask,
+            )
+
+            # Preserved verbatim without merging derived pixels
+            dst_path = Path(tmpdir) / "dst_master.h5"
+            with read_image(src_path) as src_ds:
+                save_dataset(dst_path, src_ds, compression=None)
+            with read_image(dst_path) as dst_ds:
+                numpy.testing.assert_array_equal(dst_ds.pixel_mask, src_mask)
+
+            # pixel_mask=False forces all-zero even when source has mask
+            zero_path = Path(tmpdir) / "zero_master.h5"
+            with read_image(src_path) as src_ds:
+                save_dataset(zero_path, src_ds, compression=None, pixel_mask=False)
+            with read_image(zero_path) as zero_ds:
+                numpy.testing.assert_array_equal(zero_ds.pixel_mask, numpy.zeros((2, 2), dtype=numpy.uint32))
+
+            # bool override maps True -> 0x2, False -> 0
+            bool_path = Path(tmpdir) / "bool_master.h5"
+            bool_mask = numpy.array([[True, False], [False, True]])
+            save_dataset(bool_path, [self._make_frame(src_pixels, fmt="SMV")], compression=None, pixel_mask=bool_mask)
+            with read_image(bool_path) as bool_ds:
+                numpy.testing.assert_array_equal(
+                    bool_ds.pixel_mask,
+                    numpy.array([[2, 0], [0, 2]], dtype=numpy.uint32),
+                )
+
+            # Upfront ValueError checks — no output files created
+            invalid_cases = [
+                True,
+                "bad",
+                numpy.zeros((4,), dtype=numpy.uint32),
+                numpy.zeros((2, 2), dtype=numpy.float32),
+                numpy.array([[0, -1], [0, 0]], dtype=numpy.int32),
+                numpy.array([[0, 2**32], [0, 0]], dtype=numpy.int64),
+                numpy.zeros((3, 3), dtype=numpy.uint32),
+            ]
+            for idx, bad_mask in enumerate(invalid_cases):
+                out_dir = Path(tmpdir) / f"invalid_{idx}"
+                out_path = out_dir / "bad_master.h5"
+                with self.subTest(bad_mask=bad_mask):
+                    with self.assertRaises(ValueError):
+                        save_dataset(
+                            out_path,
+                            [self._make_frame(src_pixels, fmt="SMV")],
+                            compression=None,
+                            pixel_mask=bad_mask,
+                        )
+                    self.assertFalse(out_dir.exists())
+
+    def test_hdf5_pixel_mask_precedence_caching_and_anomalies(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_frame = self._make_frame(numpy.zeros((3, 4), dtype=numpy.uint16), fmt="SMV")
+            master_path = Path(tmpdir) / "prec_master.h5"
+            save_dataset(master_path, [base_frame], compression=None)
+
+            # Distinct masks -> prefers detector/pixel_mask
+            with h5py.File(master_path, "r+") as h5f:
+                del h5f["/entry/instrument/detector/pixel_mask"]
+                del h5f["/entry/instrument/detector/detectorSpecific/pixel_mask"]
+                det_mask = numpy.full((3, 4), 1, dtype=numpy.uint32)
+                spec_mask = numpy.full((3, 4), 2, dtype=numpy.uint32)
+                h5f.create_dataset("/entry/instrument/detector/pixel_mask", data=det_mask)
+                h5f.create_dataset("/entry/instrument/detector/detectorSpecific/pixel_mask", data=spec_mask)
+            with read_image(master_path) as dset:
+                cached = dset.pixel_mask
+                numpy.testing.assert_array_equal(cached, det_mask)
+            # Still returns cached array after close()
+            numpy.testing.assert_array_equal(dset.pixel_mask, det_mask)
+
+            # First access after close() raises RuntimeError
+            closed_ds = read_image(master_path)
+            closed_ds.close()
+            with self.assertRaises(RuntimeError):
+                _ = closed_ds.pixel_mask
+
+            # Fallback to detectorSpecific/pixel_mask and safe cast from int64
+            with h5py.File(master_path, "r+") as h5f:
+                del h5f["/entry/instrument/detector/pixel_mask"]
+                del h5f["/entry/instrument/detector/detectorSpecific/pixel_mask"]
+                h5f.create_dataset(
+                    "/entry/instrument/detector/detectorSpecific/pixel_mask",
+                    data=numpy.full((3, 4), 4, dtype=numpy.int64),
+                )
+            with read_image(master_path) as dset:
+                self.assertEqual(dset.pixel_mask.dtype, numpy.uint32)
+                numpy.testing.assert_array_equal(dset.pixel_mask, numpy.full((3, 4), 4, dtype=numpy.uint32))
+
+            # Anomalies log warning and cache None
+            bad_arrays = [
+                numpy.zeros((12,), dtype=numpy.uint32),
+                numpy.zeros((2, 2), dtype=numpy.uint32),
+                numpy.full((3, 4), -1, dtype=numpy.int32),
+                numpy.full((3, 4), 2**32, dtype=numpy.int64),
+                numpy.zeros((3, 4), dtype=numpy.float32),
+            ]
+            for bad_arr in bad_arrays:
+                with h5py.File(master_path, "r+") as h5f:
+                    if "/entry/instrument/detector/pixel_mask" in h5f:
+                        del h5f["/entry/instrument/detector/pixel_mask"]
+                    if "/entry/instrument/detector/detectorSpecific/pixel_mask" in h5f:
+                        del h5f["/entry/instrument/detector/detectorSpecific/pixel_mask"]
+                    h5f.create_dataset("/entry/instrument/detector/pixel_mask", data=bad_arr)
+                with self.subTest(bad_dtype=bad_arr.dtype, bad_shape=bad_arr.shape):
+                    with read_image(master_path) as dset:
+                        with self.assertLogs("mxio.formats.hdf5", level="WARNING"):
+                            self.assertIsNone(dset.pixel_mask)
+                        self.assertIsNone(dset.pixel_mask)
+
+    def test_file_series_pixel_mask_is_none(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            smv_path = Path(tmpdir) / "frame_0001.img"
+            smv_path.write_bytes(_make_smv_bytes(numpy.zeros((4, 4), dtype=numpy.uint16)))
+            with SMVDataSet(smv_path) as dset:
+                self.assertIsNone(dset.pixel_mask)
+
+    def test_eiger_stream_dpixelmask_and_anomalies(self):
+        stream = EigerStream()
+        mask = numpy.arange(12, dtype="<u4").reshape(3, 4)
+        flatfield_hdr = json.dumps({"htype": "dflatfield-1.0", "shape": [4, 3], "type": "float32"}).encode("utf-8")
+        flatfield_blob = numpy.ones((3, 4), dtype="<f4").tobytes()
+        mask_hdr = json.dumps({"htype": "dpixelmask-1.0", "shape": [4, 3], "type": "uint32"}).encode("utf-8")
+        mask_blob = mask.tobytes()
+
+        # Reordered after flatfield
+        stream.parse_header(self._stream_header([flatfield_hdr, flatfield_blob, mask_hdr, mask_blob]))
+        self.assertEqual(stream.pixel_mask.dtype, numpy.uint32)
+        numpy.testing.assert_array_equal(stream.pixel_mask, mask)
+
+        # header_detail="basic" resets stale mask to None
+        stream.parse_header(self._stream_header())
+        self.assertIsNone(stream.pixel_mask)
+
+        # header_detail="none" (< 2 parts) raises ValueError immediately
+        with self.assertRaises(ValueError):
+            stream.parse_header([json.dumps({"series": 1}).encode("utf-8")])
+
+        # Malformed dpixelmask cases warn, set None, and finish parsing header
+        malformed_cases = [
+            [mask_hdr],  # missing payload
+            [json.dumps({"htype": "dpixelmask-1.0", "shape": [], "type": "undefined"}).encode("utf-8"), b""],
+            [mask_hdr, b"\x00" * 4],  # byte-length mismatch
+            [json.dumps({"htype": "dpixelmask-1.0", "shape": [4], "type": "uint32"}).encode("utf-8"), b"\x00" * 16],
+            [json.dumps({"htype": "dpixelmask-1.0", "shape": [4, 3], "type": "float32"}).encode("utf-8"), b"\x00" * 48],
+        ]
+        for extra in malformed_cases:
+            with self.subTest(extra_len=len(extra)):
+                with self.assertLogs("mxio.formats.eiger", level="WARNING"):
+                    meta = stream.parse_header(self._stream_header(extra))
+                self.assertIsNone(stream.pixel_mask)
+                self.assertEqual(meta["detector"], "Eiger 4M")
 
 
 class TestSyntheticSFRM(unittest.TestCase):

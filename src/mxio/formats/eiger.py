@@ -1,5 +1,3 @@
-"""Live Eiger ZeroMQ multipart Stream parser."""
-
 from __future__ import annotations
 
 import hashlib
@@ -15,7 +13,14 @@ import numpy
 from numpy.typing import NDArray
 
 from mxio.misc import bshuf
-from mxio.types import Geometry, ImageFrame, SIGNED_PIXEL_DTYPES, XYPair, build_frame
+from mxio.types import (
+    Geometry,
+    ImageFrame,
+    SIGNED_PIXEL_DTYPES,
+    XYPair,
+    build_frame,
+    coerce_pixel_mask_uint32,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +165,7 @@ class EigerStream:
     global_header: dict[str, Any]
     geometry: Optional[Geometry]
     frame: Optional[ImageFrame]
+    pixel_mask: Optional[NDArray[numpy.uint32]]
     endpoint: Optional[str]
     socket_type: Union[str, int]
     timeout: Optional[float]
@@ -218,6 +224,7 @@ class EigerStream:
         self.global_header = {}
         self.geometry = None
         self.frame = None
+        self.pixel_mask = None
 
         self.endpoint = resolved_endpoint
         self.socket_type = socket_type
@@ -445,12 +452,84 @@ class EigerStream:
         self.index = index
         return frame
 
+    def _parse_dpixelmask(self, message: Sequence[bytes]) -> Optional[NDArray[numpy.uint32]]:
+        """Scan ``message[2:]`` for a ``dpixelmask`` JSON header + raw payload pair."""
+        i = 2
+        while i < len(message):
+            part = message[i]
+            try:
+                header = json.loads(part)
+            except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                i += 1
+                continue
+            if not isinstance(header, dict):
+                i += 1
+                continue
+            htype = header.get("htype")
+            if not (isinstance(htype, str) and htype.startswith("dpixelmask")):
+                i += 1
+                continue
+
+            if i + 1 >= len(message):
+                logger.warning("Ignoring dpixelmask header with missing payload frame")
+                return None
+
+            payload = message[i + 1]
+            raw_type = header.get("type")
+            raw_shape = header.get("shape")
+            if not isinstance(raw_type, str) or raw_type == "undefined":
+                logger.warning("Ignoring dpixelmask with unsupported type %r", raw_type)
+                return None
+            if (
+                not isinstance(raw_shape, (list, tuple))
+                or len(raw_shape) != 2
+                or not all(isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 for dim in raw_shape)
+            ):
+                logger.warning("Ignoring dpixelmask with invalid shape %r", raw_shape)
+                return None
+
+            try:
+                dtype = numpy.dtype(raw_type)
+            except TypeError:
+                logger.warning("Ignoring dpixelmask with unrecognized dtype %r", raw_type)
+                return None
+            if dtype.kind not in ("i", "u", "b"):
+                logger.warning("Ignoring dpixelmask with non-integer dtype %r", dtype)
+                return None
+            if dtype.byteorder == "=" and dtype.itemsize > 1:
+                dtype = dtype.newbyteorder("<")
+
+            shape_yx = (int(raw_shape[1]), int(raw_shape[0]))
+            expected_bytes = shape_yx[0] * shape_yx[1] * dtype.itemsize
+            if len(payload) != expected_bytes:
+                logger.warning(
+                    "Ignoring dpixelmask payload length mismatch: got %d bytes, expected %d for shape %s and dtype %s",
+                    len(payload),
+                    expected_bytes,
+                    raw_shape,
+                    dtype,
+                )
+                return None
+
+            try:
+                arr = numpy.frombuffer(payload, dtype=dtype).reshape(shape_yx)
+                return coerce_pixel_mask_uint32(arr)
+            except ValueError as exc:
+                logger.warning("Ignoring invalid dpixelmask payload: %s", exc)
+                return None
+        return None
+
     def parse_header(self, message: Sequence[bytes]) -> dict[str, Any]:
         """Parse a multipart ``dheader-1.0`` message and initialize Stream metadata.
 
         :param message: Multipart ZeroMQ message frames containing JSON preamble and header.
         :returns: Normalized global header metadata dictionary for the Stream.
         """
+        """Parse multipart ``dheader-1.0`` message and initialize stream metadata."""
+        if len(message) < 2:
+            raise ValueError("dheader message requires at least 2 parts")
+
+        self.pixel_mask = None
         preamble = json.loads(message[0])
         info = json.loads(message[1])
 
@@ -484,6 +563,7 @@ class EigerStream:
             bytes(self.directory) + self.name.encode("utf-8"), digest_size=16
         ).hexdigest()
         self._in_series = True
+        self.pixel_mask = self._parse_dpixelmask(message)
         return metadata
 
     def parse_image(self, message: Sequence[bytes]) -> ImageFrame:

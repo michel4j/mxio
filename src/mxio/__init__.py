@@ -9,6 +9,8 @@ from os import PathLike
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from numpy.typing import NDArray
+
 from mxio.dataset import ContainerDataSet, DataSet, FileSeriesDataSet
 from mxio.sweep import compress_sweeps, find_sweep, parse_sweep_name, split_frame_path
 from mxio.types import (
@@ -97,6 +99,7 @@ def save_dataset(
     frames_per_file: int = 200,
     compression: Optional[str] = "bitshuffle",
     overwrite: bool = False,
+    pixel_mask: Optional[Union[NDArray, bool]] = None,
 ) -> Path:
     """Save a :class:`DataSet` or iterable of :class:`ImageFrame` objects as an HDF5/NXmx Container.
 
@@ -120,4 +123,5 @@ def save_dataset(
         frames_per_file=frames_per_file,
         compression=compression,
         overwrite=overwrite,
+        pixel_mask=pixel_mask,
     )

@@ -266,6 +266,11 @@ class DataSet(ABC):
         """
         return compress_sweeps(self.series)
 
+    @property
+    def pixel_mask(self) -> Optional[NDArray[numpy.uint32]]:
+        """Per-pixel bitmask array of shape ``(ny, nx)``, or ``None`` if unavailable."""
+        return None
+
 
 class FileSeriesDataSet(DataSet):
     """Base :class:`DataSet` for one-file-per-Frame formats (CBF, SMV, MarCCD, MAR345, RAXIS, SFRM)."""

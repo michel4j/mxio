@@ -21,6 +21,7 @@ __all__ = [
     "default_geometry",
     "compute_frame_stats",
     "build_frame",
+    "coerce_pixel_mask_uint32",
 ]
 
 
@@ -186,3 +187,17 @@ def build_frame(header: Mapping[str, Any], data: Optional[NDArray] = None) -> Im
         attrs.update(compute_frame_stats(data, attrs["cutoff_value"]))
 
     return ImageFrame(**attrs, data=data)
+
+
+def coerce_pixel_mask_uint32(arr: NDArray) -> NDArray[numpy.uint32]:
+    """Coerce a ``bool`` or integer pixel mask array to ``uint32``."""
+    if arr.dtype == numpy.bool_:
+        return numpy.where(arr, numpy.uint32(0x2), numpy.uint32(0))
+    if arr.dtype.kind in ("i", "u"):
+        if arr.size > 0:
+            if arr.dtype.kind == "i" and int(arr.min()) < 0:
+                raise ValueError("pixel_mask contains negative values")
+            if arr.dtype.itemsize > 4 and int(arr.max()) > 0xFFFFFFFF:
+                raise ValueError("pixel_mask contains values exceeding uint32 range")
+        return arr.astype(numpy.uint32, copy=False)
+    raise ValueError(f"Unsupported pixel_mask dtype {arr.dtype!r}; expected bool or integer")
